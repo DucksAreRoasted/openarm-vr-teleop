@@ -2,7 +2,27 @@
 
 面向第一次安装和操作本软件的用户。项目文件夹名称为 `openarm-teleop`；下文命令除特别说明外，均在包含 `app.sh`、`install.sh` 和 `CMakeLists.txt` 的项目根目录执行。
 
+**软件统一从 `./app.sh` 打开控制台。** 仿真、真机、录制、回放、导出、零重力及 MoveIt 均在界面中选择和操作。安装和环境检查命令只用于准备环境。
+
 本软件使用 Quest 手柄操作 OpenArm 双臂，提供 Qt 控制台、MuJoCo 仿真、CAN 真机控制、动作录制和回放、数据集导出、重力标定及可选 MoveIt 规划。基础遥操作不需要 ROS；MoveIt 单独依赖 ROS 2 Humble。
+
+[项目首页](README.md) · [专题文档导航](docs/README.md)
+
+## 目录
+
+1. [准备工作](#一准备工作)
+2. [获取与安装](#二获取与安装)
+3. [第一次启动仿真](#三第一次启动仿真)
+4. [连接 Quest 与操作](#四连接-quest-与操作)
+5. [真实机械臂操作](#五真实机械臂操作)
+6. [录制与数据管理](#六录制与数据管理)
+7. [动作回放](#七动作回放)
+8. [相机与数据集导出](#八相机与数据集导出)
+9. [零重力与标定](#九零重力与标定)
+10. [可选 MoveIt 规划](#十可选-moveit-规划)
+11. [配置与网络速查](#十一配置与网络速查)
+12. [故障排查](#十二故障排查)
+13. [日常操作与维护](#十三日常操作与维护)
 
 ## 一、准备工作
 
@@ -24,10 +44,10 @@
 
 ### 2.1 获取完整项目
 
-从维护者取得完整项目，或用团队提供的真实地址替换下面的占位地址：
+从内网仓库获取项目，执行时需能访问内网服务器，并按提示完成账号认证：
 
 ```bash
-git clone <团队提供的仓库SSH地址> openarm-teleop
+git clone http://10.10.0.23/wangweiqiang/openarm-teleop.git
 cd openarm-teleop
 ```
 
@@ -63,14 +83,16 @@ sudo apt install -y ffmpeg
 
 不必手动激活环境，启动脚本优先使用项目 `.venv/bin/python`。手动装包用 `.venv/bin/python -m pip`，避免装入其他解释器。
 
-### 2.4 编译
+### 2.4 首次构建
+
+安装完成后，执行 `./app.sh` 打开控制台，选择“仿真遥操”并点击“启动”。后台会配置 CMake 并编译相应目标，首次启动可能较慢；在底部日志区观察进度，等待仿真窗口和起手动作完成。
+
+维护者需要提前构建或排查编译错误时，可在项目根目录执行以下准备命令；日常使用仍从控制台启动：
 
 ```bash
 cmake -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
-cmake --build build -j
+cmake --build build -j2
 ```
-
-内存不足时改为 `cmake --build build -j2`。`run.sh` 会自动配置并编译遥操目标，首次启动可能较慢。
 
 ### 2.5 可选 IPOPT 逆解
 
@@ -81,7 +103,7 @@ conda create -n openarm-unitree python=3.10 pinocchio=3.1.0 numpy=1.26.4 casadi 
 conda run -n openarm-unitree python -c "import casadi; from pinocchio import casadi; print('IK dependencies OK')"
 ```
 
-不要把该环境的 NumPy 1.26 配置混入项目要求 NumPy 2 的 `.venv`。启动后以日志 `IPOPT 已接入` 判断实际启用情况；解释器查找与模式说明见 [Quest 宇树参考模式](docs/Quest宇树参考模式.md)。可用 `OPENARM_UNITREE_IPOPT=0 ./run.sh --sim` 关闭此路径。
+不要把该环境的 NumPy 1.26 配置混入项目要求 NumPy 2 的 `.venv`。启动后以日志 `IPOPT 已接入` 判断实际启用情况；解释器查找与模式说明见 [Quest 宇树参考模式](docs/Quest宇树参考模式.md)。可用 `OPENARM_UNITREE_IPOPT=0 ./app.sh` 关闭此路径。
 
 ### 2.6 文件夹改名或移动后的处理
 
@@ -91,7 +113,7 @@ conda run -n openarm-unitree python -c "import casadi; from pinocchio import cas
 
 ## 三、第一次启动仿真
 
-推荐图形控制台：
+在项目根目录打开控制台：
 
 ```bash
 ./app.sh
@@ -103,20 +125,13 @@ conda run -n openarm-unitree python -c "import casadi; from pinocchio import cas
 4. 连接 Quest 后先小幅检查单侧、另一侧及夹爪。
 5. 完成后点击“停止并释放”，确认回到停止状态。
 
-命令行入口：
+默认场景是 `models/OpenArm_V1/scene_table.xml`；若机器上仍存在历史路径 `/home/ducks/motion-trajectory-studio/model_library/OpenArm_V1/scene_table.xml`，则优先使用旧场景。要明确使用仓库版本，可在打开控制台前指定：
 
 ```bash
-./run.sh --sim
-./run.sh --print-paths
+OPENARM_MUJOCO_XML="$PWD/models/OpenArm_V1/scene_table.xml" ./app.sh
 ```
 
-第一条启动仿真、Quest 桥和录制网页面板，终端 Ctrl+C 退出。第二条仅打印模型路径，不编译、不启动。`./run.sh --no-bridge` 可不启动桥，适合已有独立桥的情况。
-
-默认场景是 `models/OpenArm_V1/scene_table.xml`；若机器上仍存在历史路径 `/home/ducks/motion-trajectory-studio/model_library/OpenArm_V1/scene_table.xml`，则优先使用旧场景。可明确指定仓库版本：
-
-```bash
-OPENARM_MUJOCO_XML="$PWD/models/OpenArm_V1/scene_table.xml" ./run.sh --sim
-```
+随后仍在界面选择“仿真遥操”并点击“启动”。
 
 仿真流程成功不能证明真机力矩稳定、无碰撞或循环返回安全。
 
@@ -155,22 +170,22 @@ OPENARM_MUJOCO_XML="$PWD/models/OpenArm_V1/scene_table.xml" ./run.sh --sim
 
 默认 **左臂 can1、右臂 can0**，编号不保证对应插口顺序。按接线核实，不要同时使能双臂来试错。
 
-### 5.2 CAN 配置
+### 5.2 在控制台配置 CAN
+
+1. 打开控制台，在“遥操作”页选择“真机遥操”。
+2. 在设备设置中填写左、右 CAN 接口，默认分别为 `can1`、`can0`，必须是两个不同接口。
+3. 核对仲裁波特率 `1000000`、数据波特率 `5000000`，硬件需支持 CAN FD 并匹配这些速率。
+4. 完成安全确认，点击“启动”；界面需要时会请求当前用户的 sudo 密码，后台先配置 CAN 再启动控制器。
+
+CAN 配置会关闭并重配接口，应先停止其他占用同一接口的控制程序。仅检查接口状态可使用：
 
 ```bash
 ip -br link
-sudo ./scripts/configure_can.sh can1 can0 1000000 5000000
 ip -details link show can1
 ip -details link show can0
 ```
 
-脚本参数依次为左接口、右接口、仲裁波特率、数据波特率；默认 CAN FD 1 Mbit/s / 5 Mbit/s，硬件需支持并匹配。脚本先关闭接口再重配，不要在控制程序运行时执行。
-
-控制台可设置左右 CAN。直接 `run.sh --real` 不自动配置接口，应先执行配置脚本；不同接口名可用以下示例（替换为真实名称）：
-
-```bash
-OPENARM_LEFT_FOLLOWER_CAN=can_left OPENARM_RIGHT_FOLLOWER_CAN=can_right ./run.sh --real
-```
+接口不存在时先检查适配器、驱动和接线，再回到界面修改实际接口名。
 
 ### 5.3 正常启动与结束
 
@@ -190,13 +205,13 @@ OPENARM_LEFT_FOLLOWER_CAN=can_left OPENARM_RIGHT_FOLLOWER_CAN=can_right ./run.sh
 1. 控制台填写批次名，例如 `pick_cube_20261023`，建议用字母、数字和下划线。
 2. 启动仿真/真机遥操，等待起手完成；需要图像时先检查相机预览。
 3. 点击“开始录制”，执行完整任务。
-4. 点击“停止”，再标记成功或失败；待标注时先处理当前条。
+4. 点击“结束本条”，再标记成功或失败；待标注时先处理当前条。
 5. 需要重录时使用“丢弃重录”或数据管理中的“重采此条”。
 6. 在数据页检查片段、标签和导出日志，不能只凭手柄震动认定保存成功。
 
 ### 6.2 手柄快捷键
 
-仅通过 `./app.sh` 启动并填写批次后支持；单独 `./run.sh` 不提供这组控制台快捷键。
+在控制台填写批次名，启动仿真或真机遥操并等待就绪后使用。
 
 | 操作 | 功能 |
 | --- | --- |
@@ -210,7 +225,11 @@ OPENARM_LEFT_FOLLOWER_CAN=can_left OPENARM_RIGHT_FOLLOWER_CAN=can_right ./run.sh
 
 数据页可浏览批次/片段、改标签、重采、导出及回放。录制中或待标注时限制编辑当前批次。平滑会生成 `processed/smooth_…/` 副本，保留源数据；先仿真检查，平滑后的指令不能当作新的真实观测。
 
-命令行模式还可访问 `http://127.0.0.1:8765` 使用本机录制面板。
+### 6.3 零重力拖动示教
+
+控制台也支持在“零重力”模式记录手动拖动时的实测关节，不要求 Quest 在线。先按真机流程核对 CAN、安全确认和负载，再启动零重力；填写批次名，将双臂拖到起点后点击“开始录制”，结束时点击“结束本条”。这一模式停录后直接保存，不进入 Quest 遥操的成功/失败待标注流程；根据界面提示到数据或回放页检查片段。
+
+零重力仍可能漂移，操作时保持可靠支撑；不要把拖动示教与 Quest 手柄快捷键流程混用。
 
 ## 七、动作回放
 
@@ -225,14 +244,7 @@ OPENARM_LEFT_FOLLOWER_CAN=can_left OPENARM_RIGHT_FOLLOWER_CAN=can_right ./run.sh
 
 次数为 0 表示持续循环。真机每遍之间保持使能并返回首帧，**返回路径不是录制路径，也没有碰撞检测**；仿真直接回首帧，不能验证真机返回过渡。还需考虑物体复位和首尾衔接。
 
-离线检查与仿真示例，路径换成实际片段：
-
-```bash
-.venv/bin/python script/replay_teaching.py recordings/sessions/demo/01 --real --check
-.venv/bin/python script/replay_teaching.py recordings/sessions/demo/01 --sim
-```
-
-第一条只检查文件，不使能；第二条仿真，命令行默认自动播放。详见 [动作录制与轨迹回放](docs/动作录制与轨迹回放.md)。
+片段选择、仿真检查和真机回放均在控制台完成。文件格式与处理细节见 [动作录制与轨迹回放](docs/动作录制与轨迹回放.md)。
 
 ## 八、相机与数据集导出
 
@@ -251,25 +263,17 @@ recordings/sessions/<批次>/
 └── lerobot/            依赖齐全且转换成功时的 LeRobot 输出
 ```
 
-手动重导：
-
-```bash
-.venv/bin/python script/openarm_dataset_export.py --batch recordings/sessions/demo
-```
-
-需要官方工具时可显式安装并转换：
+需要重导时，在“数据”页选择批次并点击“导出”，等待日志显示完成，再检查目录。可选官方导出依赖由安装脚本尝试安装；需要补装时使用项目解释器：
 
 ```bash
 .venv/bin/python -m pip install openarm-dataset
-.venv/bin/openarm-dataset-convert recordings/sessions/demo/openarm_dataset /tmp/openarm-demo-lerobot \
-  --format lerobot_v3.0 --fps 30
 ```
 
 官方工具不可用时项目会尝试本地 CSV 转 LeRobot 回退路径。检查日志和实际文件，目录存在不代表导出完整。`OPENARM_LEROBOT=0` 跳过相关自动导出；`OPENARM_LEROBOT_TASK`、`OPENARM_LEROBOT_FPS`、`OPENARM_LEROBOT_REPO` 分别设置任务、帧率、仓库标识。
 
 ## 九、零重力与标定
 
-零重力是模型重力前馈辅助，仍可能漂移或有摩擦残差，不能代替机械支撑。此功能连接真机，初次应由熟悉设备的人操作。
+零重力是模型重力前馈辅助，仍可能漂移或有摩擦残差，不能代替机械支撑。零重力、自动微调和摩擦辨识会连接真机，初次应由熟悉设备的人操作；恢复 URDF 初值和惯量辨识可离线完成。
 
 | 功能 | 是否运动 | 用途 |
 | --- | --- | --- |
@@ -280,13 +284,17 @@ recordings/sessions/<批次>/
 
 自动微调访问较大姿态范围，不执行桌面避障，必须清空标定工作区。部分操作直接覆盖配置且不另存备份，开始前自行复制 `config/gravity_comp.yaml`，记录硬件安装状态。
 
-**`--dry-run` 不一定不动臂。** `scripts/calibrate_gravity.py --dry-run` 仍会驱动采数，仅不写配置。使用已有日志离线预览才用：
+### 9.1 零重力操作
 
-```bash
-.venv/bin/python scripts/calibrate_gravity.py --skip-motion --dry-run
-```
+在“遥操作”页选择“零重力”，核对 CAN、安全确认及负载后点击“启动”。观察补偿效果，小幅拖动检查手感；结束前可靠支撑双臂，再点击“停止并释放”。该模式的拖动示教录制见第六章。
 
-零重力入口是控制台模式或 `./scripts/run_zero_g.sh`。操作细节及验收见 [重力补偿原理与实践教程](docs/重力补偿原理与实践教程.md) 和 [自动重力标定流程说明](docs/自动重力标定流程说明.md)。拟合改善不等于真机已验收。
+### 9.2 标定操作
+
+先停止并释放当前控制器，再进入“重力”页，按需要选择“写入初值”“开始微调”“辨识惯量”或“辨识摩擦”。仔细阅读确认框中的运动和写入提示；自动微调和摩擦辨识会运动，惯量辨识使用已有日志。写入后下次启动生效。
+
+“使用 URDF 初值”会恢复模型参数，不是每次开机的必做步骤。已有有效标定时，应先检查零重力手感，再决定是否微调。摩擦辨识会保存辨识参数，当前重力补偿不下发这些摩擦力矩；保存参数不代表补偿已启用。
+
+操作细节及验收见 [重力补偿原理与实践教程](docs/重力补偿原理与实践教程.md)、[自动重力标定流程说明](docs/自动重力标定流程说明.md) 和 [控制参数与标定说明](docs/控制参数与标定说明.md)。拟合改善不等于真机已验收。
 
 ## 十、可选 MoveIt 规划
 
@@ -296,14 +304,13 @@ recordings/sessions/<批次>/
 sudo apt install -y ros-humble-moveit python3-colcon-common-extensions python3-rosdep
 source /opt/ros/humble/setup.bash
 rosdep install --from-paths ros2/src --ignore-src -r -y
-./scripts/run_moveit.sh --sim
 ```
 
-rosdep 首次使用需管理员完成 `rosdep init`，再由普通用户 `rosdep update`。脚本会 colcon 构建项目 ROS 包并启动 RViz。选择规划组、设置目标，先 Plan 检查，再在仿真 Execute。MoveIt 仿真是 ROS/RViz 模型，与 MuJoCo 遥操是不同入口。
+rosdep 首次使用需管理员完成 `rosdep init`，再由普通用户 `rosdep update`。依赖就绪后打开控制台，在“遥操作”页选择“MoveIt”，保持安全确认未勾选，点击“启动”。后台会构建项目 ROS 包并打开 RViz。选择规划组、设置目标，先 Plan 检查，再在仿真 Execute。MoveIt 仿真显示 ROS/RViz 模型，遥操仿真显示 MuJoCo 模型，均从控制台进入。
 
-控制台 MoveIt 不勾急停确认时是仿真；完成硬件准备并确认后才进入真机。命令行 `./scripts/run_moveit.sh --real` 要求 CAN 已配置。首次真机规划应由熟悉 RViz 和硬件的人执行。
+控制台 MoveIt 不勾急停确认时是仿真；完成硬件准备并确认后才进入真机。真机启动时界面会先配置 CAN，再启动规划执行。首次真机规划应由熟悉 RViz 和硬件的人执行。
 
-软硬档位支持正常、中等、偏低和接触柔顺，运行中可手拖或软急停。软急停保持使能，停止并释放会失能。低刚度可能有静差，规划容差不代表最终精度，具体限制见主 README。MoveIt 和零重力不录制 Quest 遥操数据。
+软硬档位支持正常、中等、偏低和接触柔顺，运行中可手拖或软急停。软急停保持使能，停止并释放会失能。低刚度可能有静差，规划容差不代表最终精度，具体限制见 [控制参数与标定说明](docs/控制参数与标定说明.md)。MoveIt 不提供录制；零重力可记录拖动示教，流程见第六章。
 
 ## 十一、配置与网络速查
 
@@ -346,7 +353,6 @@ rosdep 首次使用需管理员完成 `rosdep init`，再由普通用户 `rosdep
 | UDP 47930 | 录制控制 |
 | UDP 47931 | 按钮示教 |
 | UDP 47934 | 控制台手柄采集快捷键 |
-| TCP 8765 | 命令行录制网页，本机访问 |
 
 WebRTC 还需要局域网直接数据通道连通，只放行两个 TCP 端口不一定能启用；不通可回退 WebSocket。按组织策略放行必要访问，不把控制端口映射到公网。
 
@@ -356,13 +362,13 @@ WebRTC 还需要局域网直接数据通道连通，只放行两个 TCP 端口�
 
 | 现象 | 处理 |
 | --- | --- |
-| 脚本 Permission denied | 检查解压是否丢执行位，可先用 bash install.sh / bash app.sh，再由维护者修复权限 |
+| 脚本 Permission denied | 检查解压是否丢执行位，在项目根目录执行 `chmod +x app.sh install.sh`，再重试 |
 | Python 缺模块 | 确认项目 .venv 解释器，重新安装并查看 pip 首个错误 |
 | CMake 找不到 MuJoCo | 用 .venv/bin/python 验证 import，重新指定 Python3_EXECUTABLE |
 | CMake 指向旧目录 | 停止后将旧 build 移出备份再配置，移动过的 .venv 也需重建 |
 | 编译 Killed | 降为 -j2，检查内存和磁盘 |
 | Qt 无法连接 display | 在桌面图形会话启动，按 Qt 插件实际错误补依赖 |
-| 场景/网格缺失 | run.sh --print-paths，核对模型完整性和旧环境变量 |
+| 场景/网格缺失 | 在控制台日志中查看场景路径，核对 models/、assets/ 和 OPENARM_MUJOCO_XML |
 | Quest 打不开网页 | 核对局域网 IP、HTTPS、桥、8443、防火墙和 Wi-Fi 隔离 |
 | 网页有但无追踪 | 检查沉浸模式、授权、手柄可见性、8442 连接和证书 |
 | 一直等待 UDP | 检查桥、左右端口和地址；跨机不能用默认环回地址 |
@@ -378,10 +384,10 @@ WebRTC 还需要局域网直接数据通道连通，只放行两个 TCP 端口�
 | RViz GLXContext 错误 | 查驱动/桌面环境，可用下面软件渲染定位显示问题 |
 
 ```bash
-OPENARM_MOVEIT_RVIZ_RENDERER=software ./scripts/run_moveit.sh --sim
+OPENARM_MOVEIT_RVIZ_RENDERER=software ./app.sh
 ```
 
-软件渲染性能较低。`You can start planning now!` 表示规划后端就绪，不代表 RViz 显示成功。处理驱动或重启前先停止并支撑机械臂。
+打开控制台后选择“MoveIt”，不勾安全确认，点击“启动”进行仿真排查。软件渲染性能较低。`You can start planning now!` 表示规划后端就绪，不代表 RViz 显示成功。处理驱动或重启前先停止并支撑机械臂。
 
 报障时提供使用模式、复现步骤、首个错误前后日志、系统/Python 版本、CAN 状态或场景路径，不发送令牌、私钥及无关敏感录制。
 
@@ -401,4 +407,4 @@ OPENARM_MOVEIT_RVIZ_RENDERER=software ./scripts/run_moveit.sh --sim
 
 部分测试依赖预先编译 C++ 目标。测试通过不代替实机验收，范围见 [安全测试](docs/SAFETY_TESTS.md)。软件采用 Apache-2.0，见 `LICENSE-APACHE`，第三方 CAN 代码见 `third_party/openarm_can/LICENSE.txt`。
 
-更多控制参数、模式限制及实现说明见 [主 README](README.md)。
+更多控制参数和模式限制见 [控制参数与标定说明](docs/控制参数与标定说明.md)；项目导航见 [主 README](README.md)，全部专题见 [文档导航](docs/README.md)。

@@ -1,13 +1,20 @@
-# OpenArm VR 遥操作仓库健康检查
+# 仓库健康检查（历史记录）
 
-> 本文是历史诊断/规划记录。同向示教功能已移除；涉及该功能的段落不再描述当前代码。
+[项目首页](../README.md) · [安装与使用说明书](../README_USER_GUIDE.md) · [文档导航](README.md)
 
-
-> 本文保留原分支的诊断与规划快照，部分现状已被整合版本更新；本次已实现和已验证的范围见 [整合记录](INTEGRATION_20261012.md)。规划条目不代表已经实现。后续已移除身体肘腕追踪链路；文中有关该链路的诊断与规划仅供历史参考。
+> **历史范围**：安全测试和控制能力以 [安全相关测试](SAFETY_TESTS.md) 为准；默认 Quest 映射见 [宇树参考模式](Quest宇树参考模式.md)。同向示教、身体肘腕追踪和旧默认模式已移除。文中的命令与验证结果按原版本解读，不作为当前启动步骤。
 
 检查日期：2026-10-12。范围是本仓库的 C++ 控制核心（`src/`）、可执行入口（`control/`）、Quest 桥（`quest/`）、ROS 2 / MoveIt（`ros2/`）、启动脚本（`scripts/`、`run.sh`、`app.sh`、`install.sh`）、测试（`tests/`）和现有文档（`docs/`、`README.md`、`AGENTS.md`）。
 
 本次只读代码，没有改控制逻辑，也没有连接 Quest、CAN 或真机。文中凡是写明「未验证」的结论，都是代码审阅无法单独证实的事项。
+
+**本页目录**
+
+- [1. 架构总览](#1-架构总览)
+- [2. 发现](#2-发现)
+- [3. 并行开发计划](#3-并行开发计划)
+- [4. 需要负责人决定的问题](#4-需要负责人决定的问题)
+- [5. 核查未覆盖的事项](#5-核查未覆盖的事项)
 
 ## 1. 架构总览
 
@@ -39,7 +46,7 @@
 1. Quest 浏览器打开 `https://<控制电脑>:8443`（`run.sh` 把桥绑在 `0.0.0.0`）。页面经 WSS（默认 8442）把手柄姿态、Grip、Trigger、A/B 或 X/Y 发给 `quest/quest_bridge.py`。
 2. 桥把每只手打成 CSV，UDP 发到本机 `47911`（右）和 `47912`（左）。骨骼模式再发 `47951`。桥到控制器的 UDP 目标默认是 `127.0.0.1`，但控制器侧的 socket 绑的是 `INADDR_ANY`。
 3. `QuestReceiveThread` 约 90 Hz 排空 UDP，用本机 `steady_clock` 盖接收时间戳。控制律不使用包内的 Quest 时间戳做超时。
-4. 另一条线程按控制周期跑逆解，把关节参考写入 `RobotSystemState`。默认律在 `HumanMimicController`：Grip 离合、虚拟臂骨骼、整臂 IK、`JointReferenceGenerator` 做速度和加速度限制，关节限位来自 URDF。
+4. 另一条线程按控制周期执行逆解，把关节参考写入 `RobotSystemState`。默认律在 `HumanMimicController`：Grip 离合、虚拟臂骨骼、整臂 IK、`JointReferenceGenerator` 做速度和加速度限制，关节限位来自 URDF。
 5. `FollowerControlThread` 以 `FREQUENCY`（1000 Hz）调用 `Control::unilateral_step()`。它读电机状态、可选地过 `SafetyFilter`、把参考打成 MIT `{kp, kd, q, dq, tau=0}`，再 `recv_all(200)`。跟随臂的重力不进前馈力矩，靠 `config/follower.yaml` 的 Kp 在电机里形成弹簧（近端 Kp 为 240）。
 6. 松开 Grip、Quest 超时或 IK 连续失败时，控制器应冻结参考并要求重新握持。笛卡尔模式和骨骼模式按这个语义实现；默认的 `human_mimic` 没有守住，见发现 H1。
 7. 停止进程时，遥操退出路径会先按测量姿态做阻尼保持（默认约 6 秒，可用 `OPENARM_QUEST_DAMP_SEC` 改），再 `disable_all()`。这是松手支撑，不是切断驱动电源。
@@ -50,7 +57,7 @@
 
 ## 2. 发现
 
-严重度：high 表示按当前代码，真机在丢跟踪、丢 CAN 或错误使能时可能继续出力矩或自行恢复运动；medium 表示安全边界不完整、构建不可重复或维护风险大；low 表示死代码、注释漂移或局部质量问题。
+严重度：high 表示按核查时代码，真机在丢跟踪、丢 CAN 或错误使能时可能继续出力矩或自行恢复运动；medium 表示安全边界不完整、构建不可重复或维护风险大；low 表示死代码、注释漂移或局部质量问题。
 
 ### H1. 默认模式在超时和 IK 失败后会把仍按住的 Grip 当成新的握持
 
@@ -95,7 +102,7 @@
 - 严重度：medium
 - 位置：仓库根目录没有 `.github/` 或其他 CI 配置；`CMakeLists.txt` 97–98 行 `skeleton_control_smoke` 为 `EXCLUDE_FROM_ALL`；`README.md` 末行只登记 `python -m unittest discover -s tests`
 - 说明：`tests/` 有 15 个文件，覆盖重力拟合、同向参考、回放对话框、相机、身体追踪、CAN 混帧解析、初始化中性帧等。这些测试大多用假头文件或纯 Python 复刻，不链接运行中的 `HumanMimicController`、`SafetyFilter` 或 CAN 年龄逻辑。Node 脚本 `tests/test_body_tracking.cjs`、`tests/test_quest_session.cjs` 不在 `unittest discover` 里。C++ 冒烟程序明确不打开 CAN，但普通 `cmake --build` 不会编译它。
-- 未验证：本环境没有 `.venv` 和 `build/`，这次检查没有实际跑测试，不知道当前 `unittest` 是否通过。
+- 未验证：本环境没有 `.venv` 和 `build/`，这次检查没有实际运行测试，不知道当前 `unittest` 是否通过。
 
 ### M1. `run.sh` 的默认仿真场景在仓库外面
 
@@ -183,7 +190,7 @@
 | --- | --- | --- | --- |
 | A1. 修正 human_mimic 的重新握持。超时和 IK 冻结期间保持 `last_grip_` 与真实 Grip 一致；只有 Grip 松开后再按下才调用 `activate_clutch`。不要在冻结分支里把 `solve_fail_count_` 清零。 | S | 无 | 单测或离线夹具：Grip 按住穿过 150 ms 超时再恢复时离合保持断开；松开再按下才跟踪。IK 失败计数在 Grip 未松开时保持在阈值以上。 |
 | A2. 抽出与同向示教相同语义的 CAN 反馈检查（年龄、从未收到、`error_code`），用到遥操 `SeedHoldMeasured`、零重力、重力标定运动和 `real_arm.cpp`。无新鲜反馈时不得发带 Kp 的保持，也不得按 `q=0` 算重力。运行中超过约定年龄则停止下发并走现有失能路径。 | M | 需要负责人确认年龄阈值和错误码含义（见问题 Q1、Q2）。在确认前可用同向示教的 150 ms 和 `error_code > 1` 作为临时同一标准，并在日志里写明。 | 伪造「位置一直为 0 且时间戳为空」的电机时，三条启动路径拒绝进入出力循环。反馈中途过期时循环退出并调用 `disable_all()`。同向示教原测试仍然通过。 |
-| A3. 让 `SafetyFilter` 使用位置、速度和首步跳变，或删掉这些字段并改掉「MIT 前有安全层」的文件头注释。跟随路径增加 `|q_des - q_meas|` 上限，因为力矩发生在电机内部。给 `velocity_limit` / `effort_limit` 恢复非零值，或保留 0 但改成明确的「未启用」配置并让仿真和真机走同一解释。`SafetyMode::Stop` 要么接到停止路径并真正发零速度保持 / 失能，要么删除。 | M | A2 的停机路径。位置数必须来自 URDF，不要启用 `openarm_constants.hpp` 里更宽的肘上限，除非 Q3 另有决定。 | 单元测试：超限参考被夹紧；非有限值保持上一帧；Stop 会发一帧明确的安全命令而不是只 `return true`。真机 Kp 弹簧的跟踪误差有上限，且上限被测试锁住。 |
+| A3. 让 `SafetyFilter` 使用位置、速度和首步跳变，或删掉这些字段并改掉「MIT 前有安全层」的文件头注释。跟随路径增加 `\|q_des - q_meas\|` 上限，因为力矩发生在电机内部。给 `velocity_limit` / `effort_limit` 恢复非零值，或保留 0 但改成明确的「未启用」配置并让仿真和真机走同一解释。`SafetyMode::Stop` 要么接到停止路径并真正发零速度保持 / 失能，要么删除。 | M | A2 的停机路径。位置数必须来自 URDF，不要启用 `openarm_constants.hpp` 里更宽的肘上限，除非 Q3 另有决定。 | 单元测试：超限参考被夹紧；非有限值保持上一帧；Stop 会发一帧明确的安全命令而不是只 `return true`。真机 Kp 弹簧的跟踪误差有上限，且上限被测试锁住。 |
 | A4. 跟随线程恢复周期超时策略：超时后保持上一参考并告警，而不是追拍。需要实时优先级时显式调用基类设置，失败时打印一次。 | S | 无 | 人为拉长 `on_timer` 时，后续拍的 `dt` 不按 1 ms 连补；日志能看到超时。 |
 
 ### B. Quest 与 ROS 2 集成
@@ -227,10 +234,18 @@
 9. **Q9.** `velocity_limit` / `effort_limit` 全 0 的「暂时解锁」是否仍是当前要求？若是，解锁到何时、由谁收回？
 10. **Q10.** 默认 human_mimic 在 Quest 短时恢复后自动续上，是否曾经是有意的操作习惯？代码注释写的是必须重新握持。确认意图后再改 A1，避免「修好」一条操作员已经依赖的行为。
 
-## 5. 这次没有验证的事项
+## 5. 核查未覆盖的事项
 
 - 没有编译 C++，没有运行 `unittest`，没有打开 MuJoCo、RViz 或 Qt。
 - 没有 CAN 适配器、电机、Quest 头显和 ROS 2 Humble，因此丢总线后电机的真实反应、急停回路、左右 CAN 默认 `can1` / `can0` 是否仍是布线，都未在硬件上确认。
 - 没有测量 1000 Hz 线程在真实总线上的超时比例。
-- H1 的重新握持是控制流阅读结论，没有步进调试器跑过该函数。
+- H1 的重新握持是控制流阅读结论，没有步进调试器运行过该函数。
 - H4 / M3 没有对运行中的桥发包或请求路径。
+
+## 相关文档
+
+- [安全相关测试](SAFETY_TESTS.md)
+- [2026-10-12 分支整合记录](INTEGRATION_20261012.md)
+- [遥操跟随与循环回放设计（历史记录）](TELEOP_RECORDING_PLAN.md)
+
+[返回文档导航](README.md) · [返回项目首页](../README.md)

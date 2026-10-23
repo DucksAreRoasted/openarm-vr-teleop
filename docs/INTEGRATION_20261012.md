@@ -1,7 +1,22 @@
 # 2026-10-12 分支整合记录
 
+[项目首页](../README.md) · [安装与使用说明书](../README_USER_GUIDE.md) · [文档导航](README.md)
+
+> **历史范围**：本文按阶段保留当时合并与验证结果。当前控制台固定为宇树参考，已不提供历史 PIKA 选择项；当前操作见 [安装与使用说明书](../README_USER_GUIDE.md)，测试范围见 [安全相关测试](SAFETY_TESTS.md)。文中的命令与验证结果按原版本解读，不作为当前启动步骤。
+
 初次整合分支：`integration/20261012`，基线为 `main` 的 `73dc004`。
 开始前已刷新 origin，原工作区无未提交改动。初次在独立目录完成整合，随后合入包含设备支持清理提交 `de11537` 的本地 `main`；未推送远端。
+
+**本页目录**
+
+- [分支范围](#分支范围)
+- [合并修正](#合并修正)
+- [使用变化](#使用变化)
+- [验证](#验证)
+- [合入 main 后验证](#合入-main-后验证)
+- [切换到此版本](#切换到此版本)
+- [Quest 默认方案与追踪清理](#quest-默认方案与追踪清理)
+- [同向示教移除](#同向示教移除)
 
 ## 分支范围
 
@@ -42,7 +57,7 @@ PC 的“丢弃重录”按钮也会要求确认。
 
 在 Ubuntu 22.04、ROS Humble 以及现有 Python 虚拟环境上执行：
 
-```bash
+```text
 cmake -S . -B build -DPython3_EXECUTABLE=/home/ducks/openarm-vr-teleop/.venv/bin/python -DCMAKE_PREFIX_PATH=/opt/ros/humble
 cmake --build build -j2
 /home/ducks/openarm-vr-teleop/.venv/bin/python -m unittest discover -s tests -v
@@ -66,7 +81,7 @@ GitHub Actions 的 Ubuntu 24.04 / ROS Jazzy 环境需推送后由远端执行，
 
 ## 合入 main 后验证
 
-- 保留 `de11537` 的设备支持清理结果，移除整合分支带入的过时说明及专用测试；当前源码无该设备控制入口。
+- 保留 `de11537` 的设备支持清理结果，移除整合分支带入的过时说明及专用测试；核查时源码无该设备控制入口。
 - 冲突处理保留 Quest 就绪后录制、二次确认重录、UDP 地址说明及场景路径查询。
 - `cmake -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python"` 和 `cmake --build build -j2` 通过。
 - Python 71 项测试全部通过：首次全套运行时离合测试因并行构建尚未完成而跳过，构建完成后单独运行 `test_human_mimic_clutch.py` 通过。
@@ -76,7 +91,7 @@ GitHub Actions 的 Ubuntu 24.04 / ROS Jazzy 环境需推送后由远端执行，
 
 ## 切换到此版本
 
-```bash
+```text
 git switch main
 cmake -S . -B build -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
 cmake --build build -j2
@@ -100,3 +115,11 @@ cmake --build build -j2
 移除控制台及 `run.sh` 的同向示教入口，删除右臂主导左臂的映射和控制循环。真机回放需要的反馈时效检查、速度保护、重力前馈和关节跟踪误差限制整理到 `ReplayArm`，回放继续按双臂 CSV 指令播放。旧操作文档与专用映射测试已删除。
 
 验证：全量 C++ 构建、Python 66 项既有测试及 1 项新增的回放反馈测试、Quest 会话 Node 检查与 `bash -n run.sh` 均通过。控制台 Quest 采集经仿真完成录制、成功/失败标注、重录与导出；回放预览完成两遍循环、暂停继续和无限循环停止。`--mirror`、`--mirror-teach` 已拒绝。真机回放控制代码仅编译和无硬件契约检查，未在 CAN 实机运行。
+
+## 相关文档
+
+- [安全相关测试](SAFETY_TESTS.md)
+- [Quest 宇树参考模式与对照测试](Quest宇树参考模式.md)
+- [动作录制与轨迹回放](动作录制与轨迹回放.md)
+
+[返回文档导航](README.md) · [返回项目首页](../README.md)
