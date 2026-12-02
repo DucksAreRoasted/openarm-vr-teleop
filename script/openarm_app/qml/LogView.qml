@@ -14,7 +14,7 @@ ColumnLayout {
 
         ComboBox {
             id: sourceBox
-            model: ["全部来源", "控制器", "标定", "录制", "控制台"]
+            model: ["全部来源", "控制器", "标定", "限位标定", "录制", "控制台"]
             onActivated: console.setLogSource(currentText)
         }
         TextField {

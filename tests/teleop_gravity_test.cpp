@@ -1,6 +1,7 @@
 // Runs the production MIT packing path against an in-memory backend, never CAN.
 #include <controller/control.hpp>
 #include <controller/replay_arm.hpp>
+#include <controller/teaching_replay.hpp>
 #include <common.hpp>
 #include <cmath>
 #include <iostream>
@@ -172,8 +173,35 @@ void test_replay_alignment(const std::string& urdf) {
                         "replay and teleop MIT frames differ");
             }
         }
+        // Model an object blocking the jaw at q=0. A second contact latch in
+        // the MIT follower used to overwrite the reference generator's preload.
+        TeachingTrajectory::Pose lower{}, upper{}, measured{}, dq{};
+        lower.fill(-3); upper.fill(3);
+        lower[7]=-.98; upper[7]=.62;
+        TeachingReplayReference jaw(measured,lower,upper);
+        TeachingTrajectory::Sample grasp{};
+        grasp.position[7]=.62;
+        auto grasp_target=target;
+        for(int tick=0;tick<180;++tick) {
+            jaw.follow_path(grasp,measured,dq,.005);
+            grasp_target[7]=jaw.position()[7];
+            replay.send(grasp_target,{});
+        }
+        require(std::abs(hardware->gripper[0].q-.05)<1e-6, "contact preload lost before motor command");
+        grasp.position[7]=-.98;
+        for(int tick=0;tick<100;++tick) {
+            jaw.follow_path(grasp,measured,dq,.005);
+            grasp_target[7]=jaw.position()[7];
+            replay.send(grasp_target,{});
+        }
+        require(hardware->gripper[0].q<-.03, "open event did not release jaw");
+        for(int tick=0;tick<65;++tick) replay.update_playback_gains(true,.005);
+        replay.send(target,{});
+        const double scale=side=="right" ? 1.1 : 1.0;
+        require(std::abs(hardware->command[4].kp-24*scale)<1e-8 &&
+                std::abs(hardware->command[6].kd-.2*std::sqrt(scale))<1e-8,"wrist playback gains");
         const auto& frame=hardware->command[6];
-        require(frame.kp==25 && frame.kd==.2, "J7 did not use follower gains");
+        require(std::abs(frame.kp-25*scale)<1e-8 && std::abs(frame.kd-.2*std::sqrt(scale))<1e-8, "J7 did not use follower gains");
         require(frame.kp*(frame.q-hardware->arm[6].position)+frame.tau > 3.4,
                 "replay still cancels PD at its former 3 Nm total cap");
         // 1 Nm constant load, I=.03 kg m^2, viscous damping=.4 Nm s/rad.
@@ -189,7 +217,7 @@ void test_replay_alignment(const std::string& urdf) {
                 motor.effort=torque;
             }
         }
-        require(std::abs(target[6]-hardware->arm[6].position-.04)<.002,
+        require(std::abs(target[6]-hardware->arm[6].position-.04/scale)<.002,
                 "loaded virtual J7 does not reach expected aligned equilibrium");
         require(std::abs(hardware->arm[6].velocity)<.01, "loaded virtual J7 did not settle");
     }
@@ -214,6 +242,7 @@ void test_replay_gravity_alignment(const std::string& urdf) {
         configure_follower_control(&teleop, load_follower_params(),8,false,side+"_arm");
         teleop.SetFollowerGravity(dynamics,tune,model.tracking_ff_gain,1);
         require(teleop.SeedHoldMeasured(),"gravity seed");
+        replay.send(replay.pose(),{}); // same first gravity frame on both control paths
         const auto target=replay.pose();
         for(int n=0;n<220;++n) {
             replay.read(); replay.send(target,{});
@@ -235,6 +264,39 @@ void test_replay_gravity_alignment(const std::string& urdf) {
         bool stopped=false;
         try { replay.read(); replay.send(target,{}); } catch(const std::runtime_error&) { stopped=true; }
         require(stopped && hw->sends==sends+1,"overspeed sent another replay command");
+    }
+}
+
+void test_replay_takeover(const std::string& urdf) {
+    GravityTune tune; GravityModel model;
+    auto lh = std::make_shared<MemoryHardware>();
+    auto rh = std::make_shared<MemoryHardware>();
+    auto ld = std::make_shared<Dynamics>(urdf,"openarm_body_link0","openarm_left_link7");
+    auto rd = std::make_shared<Dynamics>(urdf,"openarm_body_link0","openarm_right_link7");
+    require(ld->Init() && rd->Init(),"takeover dynamics init");
+    lh->arm[1].position = -.3557;
+    ReplayArm left("left",lh,ld,tune,model);
+    ReplayArm right("right",rh,rd,tune,model);
+    require(lh->sends==0 && rh->sends==0,"early hold during arm setup");
+    lh->arm[1].position = -.2634;
+    lh->arm[1].velocity = .5385;
+    rh->arm[1].position = .2108;
+    ReplayArm::capture_pair(left,right);
+    const auto l = left.pose(), r = right.pose();
+    require(l[1]==-.2634 && r[1]==.2108,"cached startup pose");
+    for (int i=0; i<=110; ++i) {
+        const double t = .005*i;
+        if (i) {
+            left.read(); right.read();
+            left.hold_takeover(l,t); right.hold_takeover(r,t);
+        }
+        double u=std::min(1., t/.5);
+        for (auto hw : {lh,rh}) {
+            const auto c=hw->command[1];
+            require(c.q==hw->arm[1].position && c.dq==0,"startup position kick");
+            require(std::abs(c.kp-240*u*u*(3-2*u))<1e-9 && c.kd==3,"incorrect hold ramp");
+            require(hw->sends==i+1,"missing takeover servo frame");
+        }
     }
 }
 
@@ -268,6 +330,7 @@ int main(int argc, char** argv) {
         test_explicit_stop(argv[1]);
         test_replay_alignment(argv[1]);
         test_replay_gravity_alignment(argv[1]);
+        test_replay_takeover(argv[1]);
         test_replay_overspeed_disables_both(argv[1]);
         std::cout << "teleop_gravity_test: ok\n";
     } catch (const std::exception& error) {

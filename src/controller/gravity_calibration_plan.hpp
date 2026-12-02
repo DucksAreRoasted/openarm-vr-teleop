@@ -67,6 +67,10 @@ const std::vector<Waypoint> kLeftWaypoints = {
     {"s_flex40", 342, Pose{-0.70, -0.15, 0.0, 0.20, 0.0, 0.0, 0.0}},
     {"s_flex20", 341, Pose{-0.35, -0.15, 0.0, 0.20, 0.0, 0.0, 0.0}},
     {"s_flex0", 340, Pose{0.0, -0.15, 0.0, 0.20, 0.0, 0.0, 0.0}},
+    // Near-straight lateral raises: shoulder to wrist ~60/90 degrees from vertical.
+    // J4 stays bent 0.20 rad so both release offsets clear the elbow stop.
+    {"s_lateral_ext60", 360, Pose{0.30, -1.07, 0.0, 0.20, 0.0, 0.0, 0.0}},
+    {"s_lateral_ext90", 361, Pose{0.0, -1.5708, 0.0, 0.20, 0.0, 0.0, 0.0}},
     // Shoulder close to hanging vertically, including both sides of j1 = 0.
     // Bent-elbow poses cover the reported zero-g lift posture; the last pose
     // checks that a local correction also works with the elbow nearly straight.
@@ -77,17 +81,26 @@ const std::vector<Waypoint> kLeftWaypoints = {
     {"s_home2", 330, Pose{0.0, -0.70, 0.0, 1.20, 0.0, 0.0, 0.0}},
 };
 
-// Visual left↔right mirror in joint space for OpenArm V1:
-// - j1/j2: negate (shoulder); j3/j4: same (elbow)
-// - j5/j6/j7: negate (wrist); URDF j7 axis flip alone is not enough for visual mirror
+// Daily affine refinement: 5 wrist + 4 elbow + 9 shoulder poses.
+// Retain original ordering, paired approaches, and all near-vertical checks.
+inline std::vector<Waypoint> calibration_waypoints(bool full = false) {
+    if (full) return kLeftWaypoints;
+    constexpr std::array<int, 18> ids{100, 110, 120, 131, 140,
+        200, 210, 220, 230, 310, 321, 344, 342, 340, 350, 351, 352, 353};
+    std::vector<Waypoint> selected;
+    for (const auto& point : kLeftWaypoints) {
+        if (std::find(ids.begin(), ids.end(), point.traj_id) != ids.end()) {
+            selected.push_back(point);
+        }
+    }
+    return selected;
+}
+
+// Reflect about the robot body's sagittal plane. J4 flexes with the same sign.
+constexpr int kRightJ3MirrorSign = -1;
 inline Pose mirror_right(const Pose& left) {
-    Pose right = left;
-    right[0] = -left[0];
-    right[1] = -left[1];
-    right[4] = -left[4];
-    right[5] = -left[5];
-    right[6] = -left[6];
-    return right;
+    return {-left[0], -left[1], kRightJ3MirrorSign * left[2], left[3],
+            -left[4], -left[5], -left[6]};
 }
 
 inline double ramp_duration(const Pose& a, const Pose& b, double speed = MAX_JOINT_SPEED) {

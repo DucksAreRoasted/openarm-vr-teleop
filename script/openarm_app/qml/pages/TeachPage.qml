@@ -43,6 +43,13 @@ Flickable {
                     onClicked: console.startDragTeach()
                 }
                 ActionButton {
+                    property string stateName: console.dragFrictionState
+                    property bool active: stateName === "on" || stateName === "rising"
+                    text: active ? "退出摩擦补偿" : "启用摩擦补偿"
+                    enabled: stateName !== "unavailable"
+                    onClicked: console.setDragFriction(!active)
+                }
+                ActionButton {
                     text: "前往起手姿势"
                     tone: "accent"
                     enabled: console.mode === "zerog" && console.running && console.canRecordStart

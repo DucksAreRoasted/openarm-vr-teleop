@@ -66,5 +66,5 @@ inline void configure_follower_gravity_model(Dynamics* dynamics, const GravityMo
     dynamics->SetEndEffectorPointMass(end_effector_mass_for(model, side), 0, 0, 0.1475);
     const auto& offset = side == "left" ? model.wrist_camera_offset_left : model.wrist_camera_offset_right;
     dynamics->SetWristCameraMass(wrist_camera_mass_for(model, side), side == "left", offset[0], offset[1], offset[2]);
-    dynamics->SetDistalMassGains(model.distal_ee_gain, model.distal_cam_gain);
+    dynamics->SetDistalMassGains(model.distal_ee_gain, wrist_camera_gains_for(model, side));
 }

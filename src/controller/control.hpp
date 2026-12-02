@@ -84,6 +84,7 @@ class Control {
     static constexpr int VEL_WINDOW_SIZE = 10;
     static constexpr double VIB_THRESHOLD = 0.7;  // [rad/s]
     std::deque<double> velocity_buffer_[NJOINTS];
+    bool external_gripper_hold_ = false;
     std::atomic_bool gripper_contact_hold_active_ {false};
     std::atomic_bool gripper_slip_boost_active_ {false};
     double gripper_hold_position_ = 0.0;
@@ -129,6 +130,7 @@ public:
     void SetFollowerGravity(std::shared_ptr<Dynamics> dynamics, const GravityTune& tune,
                             double gain, double ramp_sec = 1.0);
     // Coulomb/viscous feedforward for the gripper motor. Defaults match gravity_comp.yaml.
+    void UseExternalGripperHold() { external_gripper_hold_ = true; }
     void SetGripperFriction(double fc, double fv, double k);
     // Real CAN bus used for feedback age / error_code checks. Simulation leaves this unset.
     void BindCanBus(openarm::can::socket::OpenArm* bus);

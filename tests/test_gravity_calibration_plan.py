@@ -20,7 +20,7 @@ class GravityCalibrationPlanTests(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len(result.stdout.splitlines()), 32)
+            self.assertEqual(len(result.stdout.splitlines()), 34)
 
 
 if __name__ == "__main__":

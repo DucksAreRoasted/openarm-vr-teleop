@@ -115,6 +115,8 @@ _WRITE_ORDER = [
     "moveit_g_scale",
     "gripper_motor_kg",
     "wrist_camera_kg",
+    "left_wrist_camera_kg",
+    "right_wrist_camera_kg",
     "left_wrist_camera_present",
     "right_wrist_camera_present",
     "wrist_camera_offset_left",

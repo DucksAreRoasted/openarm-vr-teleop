@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <openarm/can/socket/openarm.hpp>
 #include <string>
 #include <thread>
@@ -23,6 +24,8 @@
 #include "../openarm_constants.hpp"
 
 namespace openarm_init {
+
+void recover_before_enable_if_requested(openarm::can::socket::OpenArm* openarm);
 
 void send_neutral_current_position_commands(openarm::can::socket::OpenArm *openarm,
                                             int cycles = 20);
@@ -49,12 +52,9 @@ public:
                                                              const MotorConfig &config,
                                                              bool enable_debug = true);
 
-private:
-    /**
-     * @brief Common initialization steps for OpenArm
-     */
-    static void initialize_(openarm::can::socket::OpenArm *openarm, const MotorConfig &config,
-                            bool enable_debug);
+    // Register the devices and state decoder without sending an enable or a MIT command.
+    static std::unique_ptr<openarm::can::socket::OpenArm> open_bus(
+        const std::string& can_device, const MotorConfig& config, bool enable_debug = false);
 };
 
 }  // namespace openarm_init

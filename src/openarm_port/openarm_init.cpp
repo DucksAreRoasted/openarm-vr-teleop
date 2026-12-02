@@ -54,6 +54,16 @@ bool init_disable_before_enable() {
     return value != nullptr && std::string(value) == "1";
 }
 
+void recover_before_enable_if_requested(openarm::can::socket::OpenArm* openarm) {
+    if (init_disable_before_enable()) {
+        // Optional recovery path for a previous abnormal stop. Keep off by default because
+        // disabling a non-zero arm briefly removes support and can create a startup jerk.
+        openarm->disable_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        openarm->recv_all();
+    }
+}
+
 openarm::can::socket::OpenArm *OpenArmInitializer::initialize_openarm(const std::string &can_device,
                                                                       bool enable_debug) {
     MotorConfig config = DEFAULT_MOTOR_CONFIG;
@@ -63,19 +73,33 @@ openarm::can::socket::OpenArm *OpenArmInitializer::initialize_openarm(const std:
 openarm::can::socket::OpenArm *OpenArmInitializer::initialize_openarm(const std::string &can_device,
                                                                       const MotorConfig &config,
                                                                       bool enable_debug) {
-    // The transport flag is CAN FD, not logging. Our configured OpenArm buses
-    // use FD regardless of enable_debug (mirror teaching runs with quiet logs).
-    openarm::can::socket::OpenArm *openarm =
-        new openarm::can::socket::OpenArm(can_device, true);
+    auto openarm = open_bus(can_device, config, enable_debug);
+    if (enable_debug) {
+        std::cout << "Enabling motors..." << std::endl;
+    }
 
-    // Perform common initialization
-    initialize_(openarm, config, enable_debug);
+    recover_before_enable_if_requested(openarm.get());
 
-    return openarm;
+    // Enable all motors, then immediately overwrite any stale MIT targets with neutral
+    // current-position frames. Without this, some motors can chase the last target that
+    // existed before a physical stop or forced process kill.
+    openarm->enable_all();
+    send_neutral_current_position_commands(openarm.get());
+
+    // Print motor counts for verification
+    if (enable_debug) {
+        size_t arm_motor_num = openarm->get_arm().get_motors().size();
+        size_t gripper_motor_num = openarm->get_gripper().get_motors().size();
+
+        std::cout << "Arm motor count: " << arm_motor_num << std::endl;
+        std::cout << "Gripper motor count: " << gripper_motor_num << std::endl;
+    }
+    return openarm.release();
 }
 
-void OpenArmInitializer::initialize_(openarm::can::socket::OpenArm *openarm,
-                                     const MotorConfig &config, bool enable_debug) {
+std::unique_ptr<openarm::can::socket::OpenArm> OpenArmInitializer::open_bus(
+    const std::string& can_device, const MotorConfig& config, bool enable_debug) {
+    auto openarm = std::make_unique<openarm::can::socket::OpenArm>(can_device, true);
     if (enable_debug) {
         std::cout << "Initializing arm motors..." << std::endl;
     }
@@ -95,32 +119,7 @@ void OpenArmInitializer::initialize_(openarm::can::socket::OpenArm *openarm,
     // Set callback mode for all motors
     openarm->set_callback_mode_all(openarm::damiao_motor::CallbackMode::STATE);
 
-    if (enable_debug) {
-        std::cout << "Enabling motors..." << std::endl;
-    }
-
-    if (init_disable_before_enable()) {
-        // Optional recovery path for a previous abnormal stop. Keep off by default because
-        // disabling a non-zero arm briefly removes support and can create a startup jerk.
-        openarm->disable_all();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        openarm->recv_all();
-    }
-
-    // Enable all motors, then immediately overwrite any stale MIT targets with neutral
-    // current-position frames. Without this, some motors can chase the last target that
-    // existed before a physical stop or forced process kill.
-    openarm->enable_all();
-    send_neutral_current_position_commands(openarm);
-
-    // Print motor counts for verification
-    if (enable_debug) {
-        size_t arm_motor_num = openarm->get_arm().get_motors().size();
-        size_t gripper_motor_num = openarm->get_gripper().get_motors().size();
-
-        std::cout << "Arm motor count: " << arm_motor_num << std::endl;
-        std::cout << "Gripper motor count: " << gripper_motor_num << std::endl;
-    }
+    return openarm;
 }
 
 }  // namespace openarm_init

@@ -19,15 +19,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from lib.gravity_yaml_io import load_params, write_params  # noqa: E402
+from lib.pinocchio_gravity_id import check_hold_pd_columns, hold_joint_pd_torque  # noqa: E402
 
 DEFAULT_YAML = ROOT / "config" / "gravity_comp.yaml"
 DEFAULT_LOG_DIR = ROOT / "recordings" / "gravity"
 DEFAULT_URDF = ROOT / "assets" / "v1.urdf"
 KP = np.array([50.0, 50.0, 50.0, 50.0, 10.0, 10.0, 10.0])
 KP_ZERO_G = np.array([5.0, 5.0, 5.0, 5.0, 1.5, 1.5, 1.5])
-# Must match openarm_gravity_calib KP_SOFT.
-KP_HOLD = np.array([2.5, 2.5, 2.0, 2.0, 1.0, 1.0, 1.0])
-KD_HOLD = np.array([0.35, 0.35, 0.3, 0.3, 0.15, 0.12, 0.15])
 
 DEFAULT_FC = [0.35, 0.35, 0.20, 0.20, 0.08, 0.08, 0.06]
 DEFAULT_FV = [0.02, 0.02, 0.015, 0.015, 0.006, 0.006, 0.005]
@@ -117,6 +115,9 @@ def tune_side(
         speed = np.maximum(speed, np.abs(data[f"dq{index}"][mask]))
         speed = np.maximum(speed, np.abs(data[f"dq_meas{index}"][mask]))
     quiet = speed < speed_max
+    if droop or g_override is not None:
+        check_hold_pd_columns(data)
+        quiet_rows = np.flatnonzero(mask)[quiet]
     scales: list[float] = []
     biases: list[float] = []
     fcs: list[float] = []
@@ -134,17 +135,16 @@ def tune_side(
         err = data[f"e{joint}"][mask][quiet]
         if droop or g_override is not None:
             # τ* = τ_g + kp·e + kd·ė. τ_g = scale·g+bias. Friction stays out of this target.
-            edot = data[f"dq{joint}"][mask][quiet] - data[f"dq_meas{joint}"][mask][quiet]
-            pd = KP_HOLD[joint - 1] * err + KD_HOLD[joint - 1] * edot
+            pd = hold_joint_pd_torque(data, joint, quiet_rows)
             if f"tau_g{joint}" in data:
                 target = data[f"tau_g{joint}"][mask][quiet] + pd
-                method = f"τ*=τ_g+{KP_HOLD[joint-1]:.1f}*e+{KD_HOLD[joint-1]:.2f}*ė"
+                method = "τ*=τ_g+PD"
             elif f"g_model{joint}" in data:
                 target = data[f"g_model{joint}"][mask][quiet] + pd
-                method = f"τ*=g_model+{KP_HOLD[joint-1]:.1f}*e+{KD_HOLD[joint-1]:.2f}*ė"
+                method = "τ*=g_model+PD"
             else:
                 target = tau_ff + pd
-                method = f"droop τff+{KP_HOLD[joint-1]:.1f}*e+{KD_HOLD[joint-1]:.2f}*ė"
+                method = "τ*=τff+PD"
         else:
             use_motor = np.std(mtau) > 0.05 and np.mean(np.abs(mtau)) > 0.05
             soft = float(np.mean(np.abs(err))) < 0.02
@@ -194,8 +194,7 @@ def tune_side(
             g_all = data[f"g_model{joint}"][mask]
         dq_all = data[f"dq_meas{joint}"][mask]
         if droop or g_override is not None:
-            edot_all = data[f"dq{joint}"][mask] - data[f"dq_meas{joint}"][mask]
-            pd_all = KP_HOLD[joint - 1] * data[f"e{joint}"][mask] + KD_HOLD[joint - 1] * edot_all
+            pd_all = hold_joint_pd_torque(data, joint, mask)
             if f"tau_g{joint}" in data:
                 resid = data[f"tau_g{joint}"][mask] + pd_all
             elif f"g_model{joint}" in data:

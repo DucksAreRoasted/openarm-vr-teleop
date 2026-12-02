@@ -1,4 +1,4 @@
-// Shared gravity feedforward. Identified friction stays in the tune and is not added.
+// Shared gravity feedforward and optional drag-teach friction compensation.
 // Aligned with OpenArmX gravity_comp: τ_ff = g_scale * G(q), then clamp.
 // Ref: https://github.com/hzhxxxxx/Xc-openarm/.../openarmx_gravity_comp/README_CN.md
 #pragma once
@@ -31,6 +31,8 @@ struct GravityModel {
     double gripper_motor_kg = 0.12;
     // Depth camera + bracket on the wrist (link7 frame). Off-axis COM torques j5/j6/j7.
     double wrist_camera_kg = 0.12;
+    double left_wrist_camera_kg = -1.0;  // Negative uses the legacy shared value.
+    double right_wrist_camera_kg = -1.0;
     bool left_wrist_camera_present = true;
     bool right_wrist_camera_present = true;
     // Optional per-arm camera COM in link7 [m]. NaN → Dynamics default (±Y, +Z).
@@ -71,7 +73,15 @@ inline bool gripper_present_for(const GravityModel& model, const std::string& si
 
 inline double wrist_camera_mass_for(const GravityModel& model, const std::string& side) {
     const bool present = side == "left" ? model.left_wrist_camera_present : model.right_wrist_camera_present;
-    return present ? std::max(0.0, model.wrist_camera_kg) : 0.0;
+    const double specific = side == "left" ? model.left_wrist_camera_kg : model.right_wrist_camera_kg;
+    return present ? std::max(0.0, specific >= 0.0 ? specific : model.wrist_camera_kg) : 0.0;
+}
+
+inline std::array<double, 7> wrist_camera_gains_for(const GravityModel& model,
+                                                   const std::string& side) {
+    const double specific = side == "left" ? model.left_wrist_camera_kg : model.right_wrist_camera_kg;
+    if (specific >= 0.0) return {1, 1, 1, 1, 1, 1, 1};
+    return model.distal_cam_gain;
 }
 
 inline double end_effector_mass_for(const GravityModel& model, const std::string& side) {
@@ -98,7 +108,7 @@ inline const std::array<double, 21>& link_com_deltas_for(const GravityModel& mod
 // OpenArmX TAU_LIMITS (Nm): proximal RS04-class, mid RS03, wrist RS00.
 inline constexpr std::array<double, 7> kTauFfLimits{20.0, 20.0, 7.0, 7.0, 2.0, 2.0, 2.0};
 
-// Coulomb + viscous model written by friction identification. Not applied as feedforward.
+// Coulomb + viscous model written by friction identification.
 inline double friction_torque(double dq, double fc, double fv, double fk) {
     const double k = std::max(1.0, fk);
     return fc * std::tanh(k * dq) + fv * dq;
@@ -114,6 +124,21 @@ inline double compose_tau_ff(double g, const GravityTune& tune, size_t joint, do
     const double tau = compose_gravity_torque(g, tune, joint, ff_gain);
     const double lim = (joint < kTauFfLimits.size()) ? kTauFfLimits[joint] : 20.0;
     return std::clamp(tau, -lim, lim);
+}
+
+// A full transition takes one second. Cap each step after a delayed control tick.
+inline double drag_friction_blend(double current, bool enabled, double dt) {
+    const double step = std::clamp(dt, 0.0, 0.02);
+    return enabled ? std::min(1.0, current + step) : std::max(0.0, current - step);
+}
+
+inline double drag_tau_ff(double g, const GravityTune& tune, size_t joint, double dq,
+                          double ff_gain, double blend) {
+    const double gravity = compose_tau_ff(g, tune, joint, dq, ff_gain);
+    if (blend <= 0.0 || !std::isfinite(dq)) return gravity;
+    const double friction = friction_torque(dq, tune.fc[joint], tune.fv[joint], tune.fk[joint]);
+    if (!std::isfinite(friction)) return gravity;
+    return std::clamp(gravity + blend * friction, -kTauFfLimits[joint], kTauFfLimits[joint]);
 }
 
 inline bool parse_array7_text(const std::string& raw, std::array<double, 7>* out) {
@@ -227,6 +252,8 @@ inline bool load_gravity_yaml(const std::string& path, GravityTune* left, Gravit
             take_scalar("ee_payload_kg", &model->ee_payload_kg);
             take_scalar("gripper_motor_kg", &model->gripper_motor_kg);
             take_scalar("wrist_camera_kg", &model->wrist_camera_kg);
+            take_scalar("left_wrist_camera_kg", &model->left_wrist_camera_kg);
+            take_scalar("right_wrist_camera_kg", &model->right_wrist_camera_kg);
             take_bool("left_wrist_camera_present", &model->left_wrist_camera_present);
             take_bool("right_wrist_camera_present", &model->right_wrist_camera_present);
             take_scalar("wrist_zero_g_kd", &model->wrist_zero_g_kd);

@@ -14,6 +14,8 @@ struct GripperFollowCommand {
 // Positive motor angle closes the gripper. Contact is inferred, not a force sensor.
 class GripperFollow {
 public:
+    static constexpr double max_motor_deflection_rad = 0.2;
+
     GripperFollowCommand step(double requested, double position, double velocity,
                               double measured, double measured_velocity,
                               double lower, double upper, double dt) {
@@ -24,8 +26,8 @@ public:
             throw std::runtime_error("gripper: invalid following input");
         }
         // Limit spring deflection instead of allowing a stalled target to run away.
-        const double lo = std::max(lower, measured - .2);
-        const double hi = std::min(upper, measured + .2);
+        const double lo = std::max(lower, measured - max_motor_deflection_rad);
+        const double hi = std::min(upper, measured + max_motor_deflection_rad);
         if (lo > hi) throw std::runtime_error("gripper: feedback outside stroke");
         if (holding_) {
             peak_request_ = std::max(peak_request_, requested);

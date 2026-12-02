@@ -7,6 +7,7 @@
 #include <controller/dynamics.hpp>
 #include <controller/gravity_comp.hpp>
 #include <controller/gravity_calibration_plan.hpp>
+#include <controller/joint_jog.hpp>
 #include <openarm_port/can_feedback.hpp>
 #include <openarm_port/gravity_hardware.hpp>
 
@@ -18,16 +19,20 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+#include <poll.h>
+#include <unistd.h>
 
 namespace {
 
@@ -35,9 +40,14 @@ using namespace gravity_calibration;
 
 constexpr std::array<double, 7> KP_TRACK{22.0, 22.0, 16.0, 16.0, 8.0, 8.0, 8.0};
 constexpr std::array<double, 7> KD_TRACK{1.0, 1.0, 0.7, 0.7, 0.3, 0.25, 0.3};
+// Low-speed slider mode uses firmer position hold than calibration tracking.
+constexpr Pose KP_JOINT_JOG{55.0, 55.0, 42.0, 42.0, 30.0, 24.0, 24.0};
+constexpr Pose KD_JOINT_JOG{1.8, 1.8, 1.25, 1.25, 0.70, 0.56, 0.60};
+constexpr Pose KI_JOINT_JOG{20.0, 20.0, 16.0, 16.0, 12.0, 10.0, 10.0};
+constexpr Pose kJointJogTrimMax{1.2, 1.2, 0.75, 0.75, 0.50, 0.35, 0.35};
 // Soft hold during dwell (reBot-style low kp): sag reveals under-compensation.
-constexpr std::array<double, 7> KP_SOFT{2.5, 2.5, 2.0, 2.0, 1.0, 1.0, 1.0};
-constexpr std::array<double, 7> KD_SOFT{0.35, 0.35, 0.3, 0.3, 0.15, 0.12, 0.15};
+constexpr std::array<double, 7> KP_SOFT{2.5, 2.5, 2.0, 2.0, 1.0, 4.0, 4.0};
+constexpr std::array<double, 7> KD_SOFT{0.35, 0.35, 0.3, 0.3, 0.15, 0.25, 0.30};
 constexpr double DWELL_S = 5.0;  // longer soft-hold so lateral sag shows in residual
 constexpr double SETTLE_S = 2.0;
 constexpr double HARD_SNAP_S = 0.7;
@@ -74,7 +84,8 @@ struct FrictionSweep {
 const std::array<FrictionSweep, 7> kFrictionSweeps{{
     {0, Pose{0.0, -0.15, 0.0, 0.45, 0.0, 0.0, 0.0}, -0.60, 0.10},
     {1, Pose{0.0, -0.40, 0.0, 1.20, 0.0, 0.0, 0.0}, -0.80, -0.15},
-    {2, Pose{0.0, -1.15, 0.0, 1.45, 0.0, 0.0, 0.0}, -0.45, 0.45},
+    // Keep the elbow at the preceding J2 sweep posture to reduce J3 gravity load.
+    {2, Pose{0.0, -0.40, 0.0, 1.20, 0.0, 0.0, 0.0}, -0.45, 0.45},
     {3, Pose{0.0, -1.15, 0.0, 1.45, 0.0, 0.0, 0.0}, 0.90, 1.90},
     {4, Pose{0.0, -1.10, 0.0, 1.45, 0.0, 0.0, 0.0}, -0.80, 0.80},
     {5, Pose{0.0, -1.10, 0.0, 1.45, 0.0, 0.0, 0.0}, -0.40, 0.50},
@@ -106,13 +117,13 @@ void apply_gravity_model(Dynamics* dynamics, const GravityModel& model, const st
     const auto& off =
         (side == "left") ? model.wrist_camera_offset_left : model.wrist_camera_offset_right;
     dynamics->SetWristCameraMass(wrist_camera_mass_for(model, side), side == "left", off[0], off[1], off[2]);
-    dynamics->SetDistalMassGains(model.distal_ee_gain, model.distal_cam_gain);
+    dynamics->SetDistalMassGains(model.distal_ee_gain, wrist_camera_gains_for(model, side));
 }
 
 
 class CsvLogger {
 public:
-    explicit CsvLogger(const std::string& directory) {
+    explicit CsvLogger(const std::string& directory, size_t plan_size) : plan_size_(plan_size) {
         if (directory.empty()) {
             return;
         }
@@ -129,11 +140,12 @@ public:
             path_.clear();
             return;
         }
-        file_ << "t,side,traj,approach,ff_gain";
+        file_ << "t,side,traj,approach,ff_gain,plan_size,right_j3_mirror_sign";
         for (int joint = 1; joint <= 7; ++joint) {
             file_ << ",q_cmd" << joint << ",q_meas" << joint << ",e" << joint << ",dq" << joint
                   << ",dq_meas" << joint << ",g_model" << joint << ",tau_g" << joint
-                  << ",tau_ff" << joint << ",mtau" << joint;
+                  << ",tau_ff" << joint << ",mtau" << joint << ",hold_kp" << joint
+                  << ",hold_kd" << joint;
         }
         file_ << "\n";
     }
@@ -145,16 +157,16 @@ public:
                const std::array<double, 7>& dq_cmd, const std::array<double, 7>& dq_meas,
                const std::array<double, 7>& g_model, const std::array<double, 7>& tau_g,
                const std::array<double, 7>& tau_ff, const std::array<double, 7>& mtau,
-               double ff_gain) {
+               const Pose& kp, const Pose& kd, double ff_gain) {
         if (!file_) {
             return;
         }
-        file_ << t << "," << side << "," << traj << "," << approach << "," << ff_gain;
+        file_ << t << "," << side << "," << traj << "," << approach << "," << ff_gain << "," << plan_size_ << "," << kRightJ3MirrorSign;
         for (int joint = 0; joint < 7; ++joint) {
             file_ << "," << q_cmd[joint] << "," << q_meas[joint] << ","
                   << (q_cmd[joint] - q_meas[joint]) << "," << dq_cmd[joint] << "," << dq_meas[joint]
                   << "," << g_model[joint] << "," << tau_g[joint] << "," << tau_ff[joint] << ","
-                  << mtau[joint];
+                  << mtau[joint] << "," << kp[joint] << "," << kd[joint];
         }
         file_ << "\n";
     }
@@ -166,6 +178,7 @@ public:
     }
 
 private:
+    size_t plan_size_;
     std::string path_;
     std::ofstream file_;
 };
@@ -187,20 +200,21 @@ public:
             path_.clear();
             return;
         }
-        file_ << "t,side,joint,speed,dir,q_cmd,q,dq_cmd,dq,tau_g,tau_cmd,mtau\n";
+        file_ << std::setprecision(12);
+        file_ << "t,side,joint,speed,dir,q_cmd,q,dq_cmd,dq,tau_g,tau_cmd,mtau,cycle\n";
     }
 
     const std::string& path() const { return path_; }
 
     void write(double t, const std::string& side, int joint, double speed, int dir, double q_cmd,
-               double q, double dq_cmd, double dq, double tau_g, double tau_cmd, double mtau) {
+               double q, double dq_cmd, double dq, double tau_g, double tau_cmd, double mtau, int cycle = 0) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!file_) {
             return;
         }
         file_ << t << "," << side << "," << joint << "," << speed << "," << dir << "," << q_cmd
               << "," << q << "," << dq_cmd << "," << dq << "," << tau_g << "," << tau_cmd << ","
-              << mtau << "\n";
+              << mtau << "," << cycle << "\n";
     }
 
     void flush() {
@@ -229,9 +243,19 @@ Pose lerp(const Pose& a, const Pose& b, double alpha) {
 class ArmCalib {
 public:
     ArmCalib(const std::string& can, const std::string& side, const std::string& urdf,
-             GravityTune tune, GravityModel model, std::shared_ptr<CsvLogger> logger)
+             GravityTune tune, GravityModel model, std::shared_ptr<CsvLogger> logger,
+             bool active = true)
         : side_(side), tune_(tune), ff_gain_(model.ff_gain), logger_(std::move(logger)),
-          gripper_present_(gripper_present_for(model, side)) {
+          gripper_present_(active && gripper_present_for(model, side)) {
+        if (!active) return;
+        dynamics_ = std::make_unique<Dynamics>(urdf, "openarm_body_link0",
+                                               "openarm_" + side_ + "_link7");
+        dynamics_->SetLinkMassScales(link_mass_scales_for(model, side_));
+        dynamics_->SetLinkComDeltas(link_com_deltas_for(model, side_));
+        if (!dynamics_->Init()) {
+            throw std::runtime_error(side_ + " 重力模型初始化失败");
+        }
+        apply_gravity_model(dynamics_.get(), model, side_);
         hardware_ = std::make_unique<openarm::can::socket::OpenArm>(can, true);
         initialize_gravity_motors(*hardware_, model, side_);
         hardware_->enable_all();
@@ -254,15 +278,6 @@ public:
             enabled_ = false;
             throw std::runtime_error(detail);
         }
-        dynamics_ = std::make_unique<Dynamics>(urdf, "openarm_body_link0",
-                                               "openarm_" + side_ + "_link7");
-        dynamics_->SetLinkMassScales(link_mass_scales_for(model, side_));
-        dynamics_->SetLinkComDeltas(link_com_deltas_for(model, side_));
-        if (!dynamics_->Init()) {
-            dynamics_.reset();
-            throw std::runtime_error(side_ + " 重力模型初始化失败");
-        }
-        apply_gravity_model(dynamics_.get(), model, side_);
         read();
         gripper_hold_ = gripper_;
         command_ = measured_;
@@ -319,6 +334,17 @@ public:
         return command_;
     }
 
+    void enable_static_sampling() { static_sampling_ = true; }
+
+    void enable_joint_jog() { joint_jog_ = true; }
+
+    void set_joint_jog_command(const Pose& q, const Pose& dq, int hold_joint) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        command_ = q;
+        command_vel_ = dq;
+        jog_hold_joint_ = hold_joint;
+    }
+
     void set_logging(bool enabled) {
         std::lock_guard<std::mutex> lock(mutex_);
         logging_ = enabled;
@@ -332,10 +358,11 @@ public:
 
     // Friction sweep: gravity-only feedforward, tight abort limits, and per-step
     // rows for `joint` while `logging` is set. joint < 0 leaves sweep mode.
-    void set_sweep(std::shared_ptr<FrictionLogger> logger, int joint, double speed, bool logging) {
+    void set_sweep(std::shared_ptr<FrictionLogger> logger, int joint, double speed, bool logging, int cycle = 0) {
         std::lock_guard<std::mutex> lock(mutex_);
         friction_logger_ = std::move(logger);
         sweep_joint_ = joint;
+        sweep_cycle_ = cycle;
         sweep_speed_ = speed;
         sweep_logging_ = logging && joint >= 0;
     }
@@ -382,27 +409,33 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         // Windowed position change, not the velocity register and not one 10 ms
         // sample. Both of those spike while the joint is stopped.
-        return settle_speed_.speed() <= speed_max;
+        return !hardware_ || settle_speed_.speed() <= speed_max;
     }
 
     double motion_speed() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return settle_speed_.speed();
+        return hardware_ ? settle_speed_.speed() : 0.0;
     }
 
     Pose hold_torque() {
         std::lock_guard<std::mutex> lock(mutex_);
         Pose gravity{}, torque{};
+        if (!hardware_) return torque;
         dynamics_->GetGravity(measured_.data(), gravity.data());
         for (size_t index = 0; index < torque.size(); ++index) {
             torque[index] = ff_gain_ * (tune_.scale[index] * gravity[index] + tune_.bias[index]) +
-                            KP_SOFT[index] * (command_[index] - measured_[index]);
+                            (KP_TRACK[index] + compliance_ * (KP_SOFT[index] - KP_TRACK[index])) *
+                            (command_[index] - measured_[index]);
         }
         return torque;
     }
 
     bool step(double t_sec, int traj_id) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!hardware_) {
+            measured_ = command_;
+            return true;
+        }
         if (fault_ || !enabled_) {
             return false;
         }
@@ -424,11 +457,17 @@ public:
         std::array<double, 7> kp{};
         std::array<double, 7> kd{};
         dynamics_->GetGravity(measured_.data(), gravity.data());
-        for (size_t index = 0; index < kp.size(); ++index) {
-            kp[index] = KP_TRACK[index] + compliance_ * (KP_SOFT[index] - KP_TRACK[index]);
-            kd[index] = KD_TRACK[index] + compliance_ * (KD_SOFT[index] - KD_TRACK[index]);
+        if (joint_jog_) {
+            kp = KP_JOINT_JOG;
+            kd = KD_JOINT_JOG;
+        } else {
+            for (size_t index = 0; index < kp.size(); ++index) {
+                kp[index] = KP_TRACK[index] + compliance_ * (KP_SOFT[index] - KP_TRACK[index]);
+                kd[index] = KD_TRACK[index] + compliance_ * (KD_SOFT[index] - KD_TRACK[index]);
+            }
         }
         const bool sweeping = sweep_joint_ >= 0;
+        const double jog_dt = have_sample_ ? std::clamp(t_sec - prev_t_, 0.0, 0.010) : 0.0;
         std::vector<openarm::damiao_motor::MITParam> arm;
         arm.reserve(7);
         for (size_t index = 0; index < measured_.size(); ++index) {
@@ -436,6 +475,13 @@ public:
             tau_ff[index] = sweeping ? std::clamp(tau_g[index], -kTauFfLimits[index], kTauFfLimits[index])
                                      : compose_tau_ff(gravity[index], tune_, index,
                                                       measured_vel_[index], ff_gain_);
+            if (joint_jog_) {
+                jog_trim_[index] = joint_jog::hold_trim(
+                    jog_trim_[index], static_cast<int>(index) == jog_hold_joint_,
+                    command_[index] - measured_[index], measured_vel_[index], jog_dt,
+                    KI_JOINT_JOG[index], kJointJogTrimMax[index], tau_ff[index], kTauFfLimits[index]);
+                tau_ff[index] += jog_trim_[index];
+            }
             arm.push_back(
                 {kp[index], kd[index], command_[index], command_vel_[index], tau_ff[index]});
         }
@@ -474,7 +520,7 @@ public:
             const int dir = command_vel_[j] > 0 ? 1 : -1;
             friction_logger_->write(t_sec, side_, sweep_joint_ + 1, sweep_speed_, dir, command_[j],
                                     sweep_q, command_vel_[j], sweep_dq, tau_g[j], sweep_tau,
-                                    measured_tau_[j]);
+                                    measured_tau_[j], sweep_cycle_);
         }
         const double dt = have_sample_ ? (t_sec - prev_t_) : 0.0;
         pos_speed_ = 0.0;
@@ -490,13 +536,19 @@ public:
         have_sample_ = true;
         settle_speed_.push(t_sec, measured_);
         double max_err = 0.0;
+        size_t worst_joint = 0;
         for (size_t index = 0; index < measured_.size(); ++index) {
-            max_err = std::max(max_err, std::abs(command_[index] - measured_[index]));
+            const double error = std::abs(command_[index] - measured_[index]);
+            if (error > max_err) {
+                max_err = error;
+                worst_joint = index;
+            }
         }
         // Interpolate with the gain blend: when soft hold ends the arm is still at its
         // sag, and a step back to the hard limit would abort before kp pulls it in.
-        const double err_limit = sweeping ? kSweepErrAbort
-                                          : kTrackErrAbort + compliance_ * (kSoftErrAbort - kTrackErrAbort);
+        const double err_limit = joint_jog_ || static_sampling_ || sweeping
+            ? kSweepErrAbort
+            : kTrackErrAbort + compliance_ * (kSoftErrAbort - kTrackErrAbort);
         const double speed_limit = sweeping ? kSweepSpeedAbort : kSpeedAbort;
         const double step_dt = std::clamp(dt, 0.0, 0.05);
         if (max_err > err_limit) {
@@ -528,18 +580,20 @@ public:
         if (over_err_s_ >= kFaultHoldS || over_speed_s_ >= kFaultHoldS) {
             fault_ = true;
             std::cerr << "[calib] " << side_ << " 中止：跟踪误差 " << std::fixed
-                      << std::setprecision(3) << max_err << " rad 持续 " << over_err_s_
+                      << std::setprecision(3) << max_err << " rad（J" << worst_joint + 1
+                      << " 目标 " << command_[worst_joint] << "，实测 " << measured_[worst_joint]
+                      << "），超限持续 " << over_err_s_
                       << " s，位移速度 " << pos_speed_ << " rad/s 持续 " << over_speed_s_
                       << " s" << std::endl;
             return false;
         }
         // Log only fully settled soft hold. τ_g is scale·g+bias, without friction.
-        if (logging_ && compliance_ >= 0.999 && logger_ && (++log_div_ % 2) == 0) {
+        if (logging_ && (static_sampling_ || compliance_ >= 0.999) && logger_ && (++log_div_ % 2) == 0) {
             // Match g_model to the refreshed q_meas in this CSV row. tau_g/tau_ff
             // still record the command actually sent before receiving feedback.
             dynamics_->GetGravity(measured_.data(), gravity.data());
             logger_->write(t_sec, side_, traj_id, approach_, command_, measured_, command_vel_,
-                           measured_vel_, gravity, tau_g, tau_ff, measured_tau_, ff_gain_);
+                           measured_vel_, gravity, tau_g, tau_ff, measured_tau_, kp, kd, ff_gain_);
         }
         return true;
     }
@@ -589,6 +643,10 @@ private:
     bool enabled_ = false;
     bool soft_hold_ = false;
     bool logging_ = false;
+    bool static_sampling_ = false;
+    bool joint_jog_ = false;
+    int jog_hold_joint_ = -1;
+    Pose jog_trim_{};
     int approach_ = 0;
     bool fault_ = false;
     double compliance_ = 0.0;
@@ -603,26 +661,664 @@ private:
     Pose prev_q_{};
     std::shared_ptr<FrictionLogger> friction_logger_;
     int sweep_joint_ = -1;
+    int sweep_cycle_ = 0;
     double sweep_speed_ = 0.0;
     bool sweep_logging_ = false;
 };
+
+// A wrist trial replays only the reviewed single-arm approach and hold pairs.
+struct StaticSample {
+    int pose;
+    int direction;
+    Pose approach;
+    Pose target;
+};
+
+bool read_static_plan(const std::string& path, bool right, Pose& start,
+                      std::vector<StaticSample>& samples) {
+    std::ifstream file(path);
+    auto read_pose = [&](Pose& pose) {
+        for (double& angle : pose) {
+            if (!(file >> angle) || !std::isfinite(angle)) return false;
+        }
+        const Pose left = right ? mirror_right(pose) : pose;
+        for (size_t j = 0; j < 7; ++j) {
+            if (left[j] < kLeftLower[j] || left[j] > kLeftUpper[j]) return false;
+        }
+        return true;
+    };
+    if (!read_pose(start)) return false;
+    for (int pose = 1; pose <= 6; ++pose) {
+        for (int direction : {1, -1}) {
+            StaticSample sample{};
+            if (!(file >> sample.pose >> sample.direction) ||
+                sample.pose != pose || sample.direction != direction ||
+                !read_pose(sample.approach) || !read_pose(sample.target)) return false;
+            if (direction == -1 && samples.back().target != sample.target) return false;
+            samples.push_back(sample);
+        }
+    }
+    std::string extra;
+    return !(file >> extra) && file.eof();
+}
 
 std::string env_or(const char* key, const std::string& fallback) {
     const char* value = std::getenv(key);
     return (value && *value) ? std::string(value) : fallback;
 }
 
+constexpr double kJ5Pi = 3.14159265358979323846;
+constexpr double kJ5CustomGuard = 170.0 * kJ5Pi / 180.0;
+
+bool valid_j5_span(double lo, double hi, bool custom, std::optional<double> expected_span = {}) {
+    if (!std::isfinite(lo) || !std::isfinite(hi)) return false;
+    const double span = hi - lo;
+    if (expected_span) {
+        const double degree = kJ5Pi / 180.0;
+        return span >= *expected_span - 30.0 * degree && span <= *expected_span + 15.0 * degree
+            && lo >= -12.0 && hi <= 12.0;
+    }
+    return custom ? span >= 0.30 && lo >= -kJ5CustomGuard && hi <= kJ5CustomGuard
+                  : std::abs(span - kJ5Pi) <= kJ5Pi / 12.0;
+}
+
+std::array<double, 2> probe_j5_stops(
+    openarm::can::socket::OpenArm& hardware, std::optional<std::array<double, 2>> center_from = {},
+    bool custom = false, std::optional<double> verified_positive = {},
+    std::optional<double> expected_span = {}) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto send_torque = [&](double torque) {
+        hardware.get_arm().mit_control_one(0, {0.0, joint_jog::kProbeDamping, 0.0, 0.0, torque});
+    };
+    try {
+        hardware.enable_all();
+        const auto initial = refresh_until_fresh(&hardware);
+        if (!initial.ok) throw std::runtime_error(format_can_feedback_verdict(initial, "J5"));
+        const auto settle_deadline = Clock::now() + 2s;
+        auto settle_since = Clock::now();
+        auto last = hardware.get_arm().get_motor(0).last_state_received();
+        double anchor = hardware.get_arm().get_motor(0).get_position();
+        while (g_running && Clock::now() < settle_deadline) {
+            hardware.refresh_all();
+            hardware.recv_all(2000);
+            const auto motor = hardware.get_arm().get_motor(0);
+            if (motor.last_state_received() > last) {
+                last = motor.last_state_received();
+                const auto now = Clock::now();
+                const double q = motor.get_position();
+                if (std::abs(q - anchor) > 0.003 || std::abs(motor.get_velocity()) > 0.08) {
+                    anchor = q;
+                    settle_since = now;
+                } else if (now - settle_since >= 300ms) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        if (!g_running || Clock::now() >= settle_deadline) {
+            throw std::runtime_error("J5 启动后尚未停稳，未施加探测力矩");
+        }
+        auto upper_stop = verified_positive;
+        if (center_from) upper_stop = std::max((*center_from)[0], (*center_from)[1]);
+        const auto sweep = [&](int direction, double retreat = 0.0) {
+            auto motor = hardware.get_arm().get_motor(0);
+            const double origin = motor.get_position();
+            const auto start = Clock::now();
+            auto previous = start;
+            auto quiet_since = start;
+            auto fast_since = start;
+            auto feedback_time = motor.last_state_received();
+            double anchor = origin;
+            double integral = 0.0;
+            double torque = 0.0;
+            std::deque<std::pair<Clock::time_point, double>> positions{{feedback_time, origin}};
+            // Record the most recent 200 ms for a useful diagnosis on real hardware.
+            std::deque<std::array<double, 6>> trace;
+            if (!std::isfinite(origin)) throw std::runtime_error("J5 起始角度无效");
+            const auto timeout = retreat > 0.0 && retreat < 0.15 ? 20s : 260s;
+            while (g_running && Clock::now() - start < timeout) {
+                hardware.recv_all(2000);
+                std::string detail;
+                if (!can_feedback_allows_torque(&hardware, "J5", &detail)) throw std::runtime_error(detail);
+                motor = hardware.get_arm().get_motor(0);
+                const auto now = Clock::now();
+                const double elapsed = std::chrono::duration<double>(now - start).count();
+                const double dt = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.02);
+                previous = now;
+                const double q = motor.get_position();
+                const double raw_dq = motor.get_velocity();
+                if (motor.last_state_received() > feedback_time) {
+                    feedback_time = motor.last_state_received();
+                    positions.emplace_back(feedback_time, q);
+                    while (positions.size() > 2 && feedback_time - positions[1].first >= 100ms) {
+                        positions.pop_front();
+                    }
+                }
+                const double window = std::chrono::duration<double>(feedback_time - positions.front().first).count();
+                const double dq = window >= 0.08 ? (q - positions.front().second) / window : 0.0;
+                trace.push_back({elapsed, q - origin, dq, raw_dq, torque, motor.get_torque()});
+                if (trace.size() > 20) trace.pop_front();
+                if (std::abs(raw_dq) <= 0.30) fast_since = now;
+                bool outside_travel = custom ? std::abs(q) > kJ5CustomGuard : std::abs(q - origin) > 3.54;
+                if (expected_span) {
+                    const double travel = *expected_span + kJ5Pi / 12.0;
+                    outside_travel = std::abs(q) > 12.0 || (upper_stop
+                        ? q < *upper_stop - travel || q > *upper_stop + 0.03
+                        : std::abs(q - origin) > travel);
+                }
+                if (!std::isfinite(q) || !std::isfinite(raw_dq) || std::abs(raw_dq) > 1.0 ||
+                    now - fast_since >= 25ms || std::abs(dq) > joint_jog::kProbeSpeedAbort ||
+                    outside_travel) {
+                    std::ostringstream detail;
+                    detail << "J5 探测超过位置或速度保护范围，位移 " << q - origin
+                           << " rad，位置测速 " << dq << " rad/s，电机测速 " << raw_dq
+                           << " rad/s，运行 " << elapsed << " s\n"
+                           << "故障前 t,q_delta,v_encoder,v_motor,tau_ff,tau_motor\n";
+                    for (const auto& row : trace) {
+                        for (double field : row) detail << field << ' ';
+                        detail << '\n';
+                    }
+                    throw std::runtime_error(detail.str());
+                }
+                if (retreat > 0.0 && direction * (q - origin) >= retreat) {
+                    send_torque(0.0);
+                    std::this_thread::sleep_for(120ms);
+                    return q;
+                }
+                if (std::abs(q - anchor) > 0.002 || std::abs(dq) > 0.01) {
+                    anchor = q;
+                    quiet_since = now;
+                }
+                if (direction * torque >= joint_jog::kProbeFeedforward - 0.01 &&
+                    now - quiet_since >= 700ms) {
+                    if (retreat > 0.0) throw std::runtime_error("J5 未能离开候选挡点");
+                    send_torque(0.0);
+                    std::this_thread::sleep_for(120ms);
+                    std::cout << "J5 " << (direction > 0 ? "+" : "-") << " 向候选挡点 "
+                              << q * (180.0 / 3.14159265358979323846) << "°" << std::endl;
+                    return q;
+                }
+                torque = joint_jog::probe_torque(direction, dq, dt, integral, torque);
+                send_torque(torque);
+                std::this_thread::sleep_for(10ms);
+            }
+            throw std::runtime_error("J5 限位探测未完成");
+        };
+        if (center_from) {
+            auto [lo, hi] = *center_from;
+            if (lo > hi) std::swap(lo, hi);
+            const double q = hardware.get_arm().get_motor(0).get_position();
+            if (!valid_j5_span(lo, hi, custom, expected_span) ||
+                !std::isfinite(q) || q < lo - 0.03 || q > hi + 0.03) {
+                throw std::runtime_error("J5 当前角度或实测挡块范围无效，不能自动回中");
+            }
+            const double delta = (lo + hi) * 0.5 - q;
+            if (std::abs(delta) > 0.005) {
+                sweep(delta > 0.0 ? 1 : -1, std::abs(delta) - 0.003);
+            }
+            hardware.disable_all();
+            return *center_from;
+        }
+        const double hi = verified_positive ? *verified_positive : sweep(1);
+        double hi_again = hi;
+        if (!verified_positive) {
+            sweep(-1, 0.08);
+            hi_again = sweep(1);
+        }
+        upper_stop = std::max(hi, hi_again);
+        const double lo = sweep(-1);
+        if (!valid_j5_span(lo, hi, custom, expected_span)) {
+            throw std::runtime_error("J5 首轮行程不符，检查静摩擦、挡块和线束");
+        }
+        sweep(1, 0.08);
+        const double lo_again = sweep(-1);
+        if (std::abs(hi - hi_again) > 0.02 || std::abs(lo - lo_again) > 0.02) {
+            throw std::runtime_error("J5 挡点重复误差过大");
+        }
+        hardware.disable_all();
+        return {(lo + lo_again) * 0.5, (hi + hi_again) * 0.5};
+    } catch (...) {
+        try {
+            hardware.get_arm().mit_control_one(0, {0.0, 0.0, 0.0, 0.0, 0.0});
+        } catch (...) {
+        }
+        try {
+            hardware.disable_all();
+        } catch (...) {
+        }
+        throw;
+    }
+}
+
+// Restore the OpenArm V1 J5 reference from the installed mechanical stops.
+int run_j5_zero(const std::string& side, bool probe = false,
+                std::optional<std::array<double, 2>> saved_stops = {}, bool custom = false,
+                std::optional<double> verified_positive = {}, std::optional<double> expected_span = {}) {
+    if (side != "left" && side != "right") return 2;
+    constexpr size_t joint = 4;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double deg = 180.0 / pi;
+    const auto can = side == "left" ? env_or("OPENARM_LEFT_FOLLOWER_CAN", "can1")
+                                     : env_or("OPENARM_RIGHT_FOLLOWER_CAN", "can0");
+    openarm::can::socket::OpenArm hardware(can, true);
+    initialize_single_joint_motor(hardware, joint);
+
+    auto prompt = [](const std::string& text) {
+        std::cout << text << std::endl;
+        std::string line;
+        if (!g_running || !std::getline(std::cin, line) || !g_running) {
+            throw std::runtime_error("已取消 J5 零位标定");
+        }
+        return line;
+    };
+    auto capture_angle = [&]() {
+        std::array<double, 5> samples{};
+        auto last = hardware.get_arm().get_motor(0).last_state_received();
+        for (double& sample : samples) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            while (g_running) {
+                hardware.refresh_all();
+                hardware.recv_all(2000);
+                const auto motor = hardware.get_arm().get_motor(0);
+                if (motor.last_state_received() > last) {
+                    const auto verdict = evaluate_openarm_feedback(hardware, std::chrono::steady_clock::now());
+                    if (!verdict.ok) throw std::runtime_error(format_can_feedback_verdict(verdict, "J5"));
+                    last = motor.last_state_received();
+                    sample = motor.get_position();
+                    if (!std::isfinite(sample)) throw std::runtime_error("J5 角度无效");
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("J5 未收到新鲜反馈，请检查供电和 CAN");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            }
+            if (!g_running) throw std::runtime_error("已取消 J5 零位标定");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::sort(samples.begin(), samples.end());
+        if (samples.back() - samples.front() > 0.01) {
+            throw std::runtime_error("J5 角度未稳定，请固定在采样位置");
+        }
+        return samples[samples.size() / 2];
+    };
+
+    std::cout << "OpenArm V1 " << side << " J5，接口 " << can
+              << "，电机 0x05 / 0x15。请先停止控制器，复装挡块并支撑机械臂。" << std::endl;
+    std::array<double, 2> stops{};
+    if (saved_stops) {
+        stops = *saved_stops;
+        if (prompt("已载入本次实测挡块。确认支撑、急停及运动范围后输入 CENTER，低速回中。")
+            != "CENTER") return 0;
+    } else if (probe) {
+        if (prompt("确认 J5 已复装、无负载、可在机械挡块间自由转动。"
+                   "确认急停和支撑，人员离开运动范围后输入 PROBE。") != "PROBE") return 0;
+        stops = probe_j5_stops(hardware, {}, custom, verified_positive, expected_span);
+    } else {
+        if (prompt("核对 CAN 映射、实体急停及机械支撑后，输入 READY。") != "READY") return 0;
+        if (!prompt("用手轻转到第一端机械挡块，固定后按回车。").empty()) return 0;
+        stops[0] = capture_angle();
+        std::cout << "第一端 " << stops[0] * deg << "°" << std::endl;
+        if (!prompt("沿同一活动区间转到另一端机械挡块，固定后按回车。").empty()) return 0;
+        stops[1] = capture_angle();
+    }
+    const auto [first, second] = stops;
+    const double span = std::abs(second - first);
+    const double middle = (first + second) * 0.5;
+    std::cout << std::fixed << std::setprecision(3) << "两端 " << first * deg << "° / " << second * deg
+              << "°，行程 " << span * deg << "°，候选零位 " << middle * deg
+              << "°（当前编码器坐标）" << std::endl;
+    if (!valid_j5_span(std::min(first, second), std::max(first, second), custom, expected_span)) {
+        throw std::runtime_error(custom ? "实测挡块范围无效"
+                                        : "行程与原厂 V1 约 180° 的挡块范围不符");
+    }
+    if (probe || saved_stops) {
+        std::cout << "J5 正在低速回到挡块中点。" << std::endl;
+        probe_j5_stops(hardware, stops, custom, {}, expected_span);
+    } else {
+        if (!prompt("按 V1 零姿态核对腕部方向。手动移到候选零位并固定，按回车读取当前位置。").empty()) {
+            return 0;
+        }
+    }
+    const double at_middle = capture_angle();
+    std::cout << "当前位置 " << at_middle * deg << "°，偏差 " << (at_middle - middle) * deg << "°" << std::endl;
+    if (std::abs(at_middle - middle) > 1.0 / deg) {
+        throw std::runtime_error("J5 尚未对齐候选零位");
+    }
+    const std::string confirm = "WRITE " + side + " J5";
+    if (prompt("保持关节固定。将当前位置写为编码器零位，请输入 " + confirm +
+               "。直接回车只预览。") != confirm) return 0;
+
+    // Match the upstream DaMiao sequence: classic CAN Disable → Set Zero → Disable.
+    openarm::canbus::CANSocket config_bus(can, false);
+    can_frame frame{};
+    frame.can_id = kGravityArmMotorTx[joint];
+    frame.can_dlc = 8;
+    std::memset(frame.data, 0xff, sizeof(frame.data));
+    auto write_command = [&](uint8_t command) {
+        frame.data[7] = command;
+        if (!config_bus.write_can_frame(frame)) throw std::runtime_error("J5 配置帧发送失败");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    write_command(0xfd);
+    if (std::abs(capture_angle() - middle) > 1.0 / deg) {
+        throw std::runtime_error("关节已移动，取消写入");
+    }
+    if (!g_running) return 1;
+    write_command(0xfe);
+    write_command(0xfd);
+    const double after = capture_angle();
+    if (std::abs(after) > 0.02) {
+        throw std::runtime_error("零位命令已发送，但回读未接近 0；请保持关节固定并核查");
+    }
+    std::cout << side << " J5 零位回读 " << after * deg << "°。断电重上后请复核。" << std::endl;
+    return 0;
+}
+
+class SingleMotorJog {
+public:
+    SingleMotorJog(const std::string& can, size_t joint)
+        : hardware_(can, true), joint_(joint), label_("J" + std::to_string(joint + 1)) {
+        initialize_single_joint_motor(hardware_, joint_);
+    }
+
+    ~SingleMotorJog() {
+        if (!enabled_) return;
+        try {
+            hardware_.disable_all();
+        } catch (...) {
+        }
+    }
+
+    void start() {
+        enabled_ = true;
+        hardware_.enable_all();
+        const auto verdict = refresh_until_fresh(&hardware_);
+        if (!verdict.ok) throw std::runtime_error(format_can_feedback_verdict(verdict, label_));
+    }
+
+    double measured() { return motor().get_position(); }
+
+    void step(double command, double velocity, bool holding, double dt) {
+        hardware_.recv_all(0);
+        std::string detail;
+        if (!can_feedback_allows_torque(&hardware_, label_, &detail)) {
+            throw std::runtime_error(detail);
+        }
+        const double error = command - measured();
+        const double speed = motor().get_velocity();
+        if (!std::isfinite(error) || !std::isfinite(speed)) {
+            throw std::runtime_error(label_ + " 位置或速度反馈无效");
+        }
+        over_error_s_ = std::abs(error) > kSweepErrAbort ? over_error_s_ + dt : 0.0;
+        over_speed_s_ = std::abs(speed) > kSweepSpeedAbort ? over_speed_s_ + dt : 0.0;
+        if (over_error_s_ >= kFaultHoldS || over_speed_s_ >= kFaultHoldS) {
+            throw std::runtime_error(label_ + " 跟踪误差或速度超过保护阈值");
+        }
+        trim_ = joint_jog::hold_trim(trim_, holding, error, speed, dt, KI_JOINT_JOG[joint_],
+                                    kJointJogTrimMax[joint_], 0.0, kTauFfLimits[joint_]);
+        hardware_.get_arm().mit_control_one(
+            0, {KP_JOINT_JOG[joint_], KD_JOINT_JOG[joint_], command, velocity, trim_});
+        hardware_.recv_all(2000);
+    }
+
+private:
+    openarm::damiao_motor::Motor motor() {
+        return hardware_.get_arm().get_motor(0);
+    }
+
+    openarm::can::socket::OpenArm hardware_;
+    size_t joint_;
+    std::string label_;
+    bool enabled_ = false;
+    double over_error_s_ = 0.0;
+    double over_speed_s_ = 0.0;
+    double trim_ = 0.0;
+};
+
+int run_joint_jog(const std::string& side, bool simulate, int joint_index) {
+    if (side != "left" && side != "right") return 2;
+    const auto root = env_or("OPENARM_ROOT", ".");
+    const auto urdf = env_or("OPENARM_URDF", root + "/assets/v1.urdf");
+    const auto yaml = env_or("OPENARM_GRAVITY_YAML", root + "/config/gravity_comp.yaml");
+    const auto can = side == "left" ? env_or("OPENARM_LEFT_FOLLOWER_CAN", "can1")
+                                     : env_or("OPENARM_RIGHT_FOLLOWER_CAN", "can0");
+    Dynamics geometry(urdf, "openarm_body_link0", "openarm_" + side + "_link7");
+    std::vector<double> lower, upper;
+    if (!geometry.Init() || !geometry.GetJointPositionLimits(&lower, &upper) ||
+        lower.size() != 7 || upper.size() != 7) {
+        throw std::runtime_error("无法读取 7 个关节的 URDF 限位");
+    }
+    GravityTune left_tune, right_tune;
+    GravityModel model;
+    std::unique_ptr<ArmCalib> arm;
+    std::unique_ptr<SingleMotorJog> single;
+    if (!g_running) return 0;
+    if (!simulate && joint_index >= 0) {
+        single = std::make_unique<SingleMotorJog>(can, joint_index);
+        single->start();
+    } else if (!simulate) {
+        if (!load_gravity_yaml(yaml, &left_tune, &right_tune, &model)) {
+            throw std::runtime_error("无法读取重力配置 " + yaml);
+        }
+        if (!g_running) return 0;
+        arm = std::make_unique<ArmCalib>(can, side, urdf,
+                                       side == "left" ? left_tune : right_tune, model, nullptr);
+        arm->enable_joint_jog();
+    }
+    Pose command = arm ? arm->measured() : Pose{};
+    if (single) command[joint_index] = single->measured();
+    for (size_t j = 0; j < command.size(); ++j) {
+        if (joint_index >= 0 && j != static_cast<size_t>(joint_index)) continue;
+        if (!std::isfinite(command[j]) || command[j] < lower[j] - 0.01 ||
+            command[j] > upper[j] + 0.01) {
+            throw std::runtime_error("J" + std::to_string(j + 1) + " 起始角度超出 URDF 限位");
+        }
+        const double start_in_bounds = std::clamp(command[j], lower[j], upper[j]);
+        lower[j] = std::min(lower[j] + kLimitMargin, start_in_bounds);
+        upper[j] = std::max(upper[j] - kLimitMargin, start_in_bounds);
+    }
+    if (joint_index >= 0) {
+        std::cout << "[joint-jog] " << side << " J" << joint_index + 1
+                  << " Kp " << KP_JOINT_JOG[joint_index] << " Kd " << KD_JOINT_JOG[joint_index]
+                  << "，单电机模式，重力前馈关闭\n";
+    } else {
+        std::cout << "[joint-jog] " << side << " Kp";
+        for (double kp : KP_JOINT_JOG) std::cout << ' ' << kp;
+        std::cout << " Kd";
+        for (double kd : KD_JOINT_JOG) std::cout << ' ' << kd;
+        std::cout << '\n';
+    }
+    std::cout << std::setprecision(10);
+    for (size_t j = 0; j < command.size(); ++j) {
+        if (joint_index >= 0 && j != static_cast<size_t>(joint_index)) continue;
+        std::cout << "JOG_LIMIT " << j << ' ' << lower[j] << ' ' << upper[j] << '\n';
+    }
+    std::cout << "JOG_READY" << std::endl;
+
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    const auto start = Clock::now();
+    auto last_input = start;
+    auto next_report = start;
+    auto next = start;
+    auto last_step = start;
+    std::string input;
+    int active = -1;
+    int requested_joint = -1;
+    double requested_target = 0.0;
+    double velocity = 0.0;
+    while (g_running) {
+        const auto now = Clock::now();
+        pollfd stdin_poll{STDIN_FILENO, POLLIN, 0};
+        if (::poll(&stdin_poll, 1, 0) > 0 && stdin_poll.revents != 0) {
+            if (stdin_poll.revents & (POLLHUP | POLLERR | POLLNVAL)) return 0;
+            char chunk[2048];
+            const auto count = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+            if (count <= 0) return 0;
+            input.append(chunk, static_cast<size_t>(count));
+            size_t boundary;
+            while ((boundary = input.find('\n')) != std::string::npos) {
+                const auto line = input.substr(0, boundary);
+                input.erase(0, boundary + 1);
+                if (line == "ping") {
+                    last_input = now;
+                    continue;
+                }
+                std::istringstream request(line);
+                std::string action, extra;
+                int joint;
+                double target;
+                if (!(request >> action >> joint >> target) || (request >> extra) ||
+                    action != "set" || joint < 0 || joint >= 7 || !std::isfinite(target)) {
+                    throw std::runtime_error("收到无效的关节调试指令");
+                }
+                if (joint_index >= 0 && joint != joint_index) {
+                    throw std::runtime_error("目标关节与单电机调试选择不一致");
+                }
+                requested_joint = joint;
+                requested_target = std::clamp(target, lower[joint], upper[joint]);
+                last_input = now;
+            }
+            if (input.size() > sizeof(chunk)) throw std::runtime_error("关节调试指令过长");
+        }
+        if (!g_running) return 0;
+        if (now - last_input > 750ms) throw std::runtime_error("关节调试连接超时");
+        const double dt = std::clamp(std::chrono::duration<double>(now - last_step).count(), 0.0, 0.010);
+        last_step = now;
+        if (velocity == 0.0) active = requested_joint;
+        Pose command_vel{};
+        int hold_joint = -1;
+        if (active >= 0 && dt > 0.0) {
+            const bool brake = active != requested_joint;
+            if (joint_jog::advance(requested_target, lower[active], upper[active], dt,
+                                   brake, command[active], velocity)) {
+                hold_joint = active;
+            }
+            command_vel[active] = velocity;
+        }
+        if (arm) {
+            arm->set_joint_jog_command(command, command_vel, hold_joint);
+            if (!arm->step(std::chrono::duration<double>(now - start).count(), 0)) return 1;
+        }
+        if (single) {
+            single->step(command[joint_index], command_vel[joint_index], hold_joint == joint_index, dt);
+        }
+        if (now >= next_report) {
+            auto measured = arm ? arm->measured() : command;
+            if (single) measured[joint_index] = single->measured();
+            Pose goal = command;
+            if (requested_joint >= 0) goal[requested_joint] = requested_target;
+            std::cout << "JOG_STATE";
+            for (double q : measured) std::cout << ' ' << q;
+            for (double q : goal) std::cout << ' ' << q;
+            std::cout << std::endl;
+            next_report = now + 100ms;
+        }
+        next = std::max(next + 10ms, now + 10ms);
+        std::this_thread::sleep_until(next);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if ((argc >= 3 && argc <= 5) && std::strcmp(argv[1], "--j5-probe-custom") == 0) {
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        try {
+            std::optional<double> verified_positive;
+            std::optional<double> expected_span;
+            auto read_degrees = [](const char* arg) {
+                size_t used = 0;
+                const double degrees = std::stod(arg, &used);
+                if (arg[used] != '\0' || !std::isfinite(degrees)) {
+                    throw std::runtime_error("参数须为有限角度");
+                }
+                return degrees * kJ5Pi / 180.0;
+            };
+            if (argc == 5) {
+                expected_span = read_degrees(argv[4]);
+                if (*expected_span < kJ5Pi / 6.0 || *expected_span > 2.0 * kJ5Pi) {
+                    throw std::runtime_error("预期行程须在 30°–360° 内");
+                }
+            }
+            if (argc >= 4 && std::strcmp(argv[3], "unknown") != 0) {
+                verified_positive = read_degrees(argv[3]);
+                if (std::abs(*verified_positive) >= (expected_span ? 12.0 : kJ5CustomGuard)) {
+                    throw std::runtime_error("已复核的正向挡点须位于编码器保护范围内");
+                }
+            }
+            return run_j5_zero(argv[2], true, {}, true, verified_positive, expected_span);
+        } catch (const std::exception& error) {
+            std::cerr << "[j5-zero] " << error.what() << std::endl;
+            return 1;
+        }
+    }
+    if (argc == 5 && std::strcmp(argv[1], "--j5-center") == 0) {
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        try {
+            std::array<double, 2> stops{};
+            for (size_t i = 0; i < stops.size(); ++i) {
+                size_t used = 0;
+                stops[i] = std::stod(argv[i + 3], &used) * (3.14159265358979323846 / 180.0);
+                if (argv[i + 3][used] != '\0' || !std::isfinite(stops[i])) {
+                    throw std::runtime_error("挡块参数须为有限角度");
+                }
+            }
+            return run_j5_zero(argv[2], false, stops);
+        } catch (const std::exception& error) {
+            std::cerr << "[j5-zero] " << error.what() << std::endl;
+            return 1;
+        }
+    }
+    if (argc == 3 && (std::strcmp(argv[1], "--j5-zero") == 0 ||
+                      std::strcmp(argv[1], "--j5-probe") == 0)) {
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        try {
+            return run_j5_zero(argv[2], std::strcmp(argv[1], "--j5-probe") == 0);
+        } catch (const std::exception& error) {
+            std::cerr << "[j5-zero] " << error.what() << std::endl;
+            return 1;
+        }
+    }
+    if ((argc == 3 || argc == 4) && (std::strcmp(argv[1], "--joint-jog") == 0 ||
+                      std::strcmp(argv[1], "--joint-jog-sim") == 0)) {
+        int joint_index = -1;
+        if (argc == 4) {
+            if (std::strlen(argv[3]) != 1 || argv[3][0] < '1' || argv[3][0] > '7') {
+                std::cerr << "[joint-jog] 关节编号须为 1–7" << std::endl;
+                return 2;
+            }
+            joint_index = argv[3][0] - '1';
+        }
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        try {
+            return run_joint_jog(argv[2], std::strcmp(argv[1], "--joint-jog-sim") == 0, joint_index);
+        } catch (const std::exception& error) {
+            std::cerr << "[joint-jog] " << error.what() << std::endl;
+            return 1;
+        }
+    }
+    const std::string profile = env_or("OPENARM_CALIB_PROFILE", "quick");
+    if (profile != "quick" && profile != "full") {
+        std::cerr << "[calib] 无效采集方案：" << profile << "（quick|full）" << std::endl;
+        return 2;
+    }
+    const auto waypoints = calibration_waypoints(profile == "full");
     // Preview exits before configuration loading, CAN initialization or logging.
     if (argc == 2 && std::strcmp(argv[1], "--preview-plan") == 0) {
         std::cout << "{\"transit_speed\":" << TRANSIT_JOINT_SPEED
                   << ",\"initial_speed\":" << MAX_JOINT_SPEED
                   << ",\"dwell_min\":1.2,\"dwell_max\":" << APPROACH_DWELL_S
                   << ",\"poses\":[";
-        for (size_t index = 0; index < kLeftWaypoints.size(); ++index) {
-            const auto& waypoint = kLeftWaypoints[index];
+        for (size_t index = 0; index < waypoints.size(); ++index) {
+            const auto& waypoint = waypoints[index];
             std::cout << (index ? "," : "") << "{\"name\":\"" << waypoint.name
                       << "\",\"traj\":" << waypoint.traj_id << ",\"q\":[";
             for (size_t joint = 0; joint < 7; ++joint) {
@@ -633,11 +1329,31 @@ int main(int argc, char** argv) {
         std::cout << "]}\n";
         return 0;
     }
-    const bool friction_mode = argc == 2 && std::strcmp(argv[1], "--friction") == 0;
+    const bool j5_friction = argc == 2 && std::strcmp(argv[1], "--friction-j5") == 0;
+    const bool friction_mode = j5_friction || (argc == 2 && std::strcmp(argv[1], "--friction") == 0);
     const bool gripper_mode = argc == 2 && std::strcmp(argv[1], "--friction-gripper") == 0;
-    if (argc != 1 && !friction_mode && !gripper_mode) {
-        std::cerr << "Usage: openarm_gravity_calib [--preview-plan|--friction|--friction-gripper]"
+    const bool wrist_static = argc == 3 && std::strcmp(argv[1], "--wrist-static-plan") == 0;
+    if (argc != 1 && !friction_mode && !gripper_mode && !wrist_static) {
+        std::cerr << "Usage: openarm_gravity_calib [--preview-plan|--friction|--friction-j5|--friction-gripper|"
+                     "--wrist-static-plan PATH|--j5-zero SIDE|--j5-probe SIDE|"
+                     "--joint-jog SIDE [JOINT]|--joint-jog-sim SIDE [JOINT]]"
                   << std::endl;
+        return 2;
+    }
+    const std::string selected_side = env_or("OPENARM_CALIB_ACCESSORY_SIDE", "both");
+    if (selected_side != "both" &&
+        ((selected_side != "left" && selected_side != "right") ||
+         profile != "quick" || friction_mode || gripper_mode)) {
+        std::cerr << "[calib] 单臂附件采集仅支持 left/right 和快速姿态" << std::endl;
+        return 2;
+    }
+    const bool move_left = selected_side != "right";
+    const bool move_right = selected_side != "left";
+    Pose static_start{};
+    std::vector<StaticSample> static_samples;
+    if (wrist_static && (selected_side == "both" ||
+        !read_static_plan(argv[2], move_right, static_start, static_samples))) {
+        std::cerr << "[calib] 腕部六点计划无效或未指定单臂" << std::endl;
         return 2;
     }
     std::signal(SIGINT, on_signal);
@@ -669,15 +1385,15 @@ int main(int argc, char** argv) {
                   << std::endl;
         trajectory = "waypoints";
     }
-    const auto waypoints = kLeftWaypoints;
     const std::string approach_mode = env_or("OPENARM_CALIB_APPROACH", "both");
     if (!friction_mode && !gripper_mode && approach_mode != "both" && approach_mode != "single") {
         std::cerr << "[calib] 无效接近方式：" << approach_mode << "（both|single）" << std::endl;
         return 2;
     }
     const bool two_sided = approach_mode == "both";
-    if (!friction_mode && !gripper_mode) {
-        std::cout << "[calib] trajectory=" << trajectory << std::endl;
+    if (selected_side != "both" && !two_sided) return 2;
+    if (!friction_mode && !gripper_mode && !wrist_static) {
+        std::cout << "[calib] profile=" << profile << " trajectory=" << trajectory << std::endl;
         std::cout << "[calib] " << waypoints.size()
                   << " 个姿态，含 4 个肩部垂直附近姿态；双向采数按稳定程度提前完成"
                   << std::endl;
@@ -690,6 +1406,10 @@ int main(int argc, char** argv) {
     GravityTune right_tune;
     GravityModel model;
     if (!load_gravity_yaml(yaml, &left_tune, &right_tune, &model)) {
+        if (selected_side != "both") {
+            std::cerr << "[calib] 读不到附件采集配置 " << yaml << std::endl;
+            return 1;
+        }
         std::cerr << "[calib] 读不到 " << yaml << "，用解析默认" << std::endl;
         seed_default_friction(&left_tune);
         seed_default_friction(&right_tune);
@@ -716,20 +1436,22 @@ int main(int argc, char** argv) {
                       << std::endl;
         }
     } else {
-        logger = std::make_shared<CsvLogger>(log_dir);
+        logger = std::make_shared<CsvLogger>(log_dir, wrist_static ? 6 : waypoints.size());
         if (logger->path().empty()) {
             std::cerr << "[calib] 打不开日志目录 " << log_dir << std::endl;
             return 1;
         }
         std::cout << "LOG_PATH=" << logger->path() << std::endl;
-        std::cout << "[calib] 左右严格镜像同步；移动硬跟踪，停留低 kp 软持采下垂残差。" << std::endl;
+        std::cout << "[calib] 采集侧=" << selected_side
+                  << (wrist_static ? "；六点静态保持采数。" : "；移动硬跟踪，停留低 kp 软持采下垂残差。")
+                  << std::endl;
     }
 
     std::unique_ptr<ArmCalib> left;
     std::unique_ptr<ArmCalib> right;
     try {
-        left = std::make_unique<ArmCalib>(left_can, "left", urdf, left_tune, model, logger);
-        right = std::make_unique<ArmCalib>(right_can, "right", urdf, right_tune, model, logger);
+        left = std::make_unique<ArmCalib>(left_can, "left", urdf, left_tune, model, logger, move_left);
+        right = std::make_unique<ArmCalib>(right_can, "right", urdf, right_tune, model, logger, move_right);
     } catch (const std::exception& error) {
         std::cerr << "[calib] 启动失败：" << error.what() << std::endl;
         return 1;
@@ -905,6 +1627,85 @@ int main(int argc, char** argv) {
         }
     };
 
+    if (wrist_static) {
+        ArmCalib& active = move_left ? *left : *right;
+        active.enable_static_sampling();
+        auto distance = [](const Pose& from, const Pose& to) {
+            double max_delta = 0.0;
+            for (size_t j = 0; j < 7; ++j) {
+                max_delta = std::max(max_delta, std::abs(from[j] - to[j]));
+            }
+            return max_delta;
+        };
+        Pose at = active.measured();
+        if (distance(at, static_start) > 0.025) {
+            std::cerr << "[calib] 起点偏离已预览的腕部计划，未执行" << std::endl;
+            return 1;
+        }
+        const Pose other{};
+        auto command = [&](const Pose& goal, int id) {
+            ramp_hard(move_left ? at : other, move_right ? at : other,
+                      move_left ? goal : other, move_right ? goal : other, id, 0.12);
+            active.set_command(goal);
+            at = goal;
+        };
+        auto tick = [&](int id) {
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            sleep_step(std::chrono::duration<double>(elapsed).count(), id);
+        };
+        for (const auto& sample : static_samples) {
+            if (!g_running) break;
+            command(sample.approach, sample.pose);
+            if (!g_running) break;
+            command(sample.target, sample.pose);
+            const auto begin = std::chrono::steady_clock::now();
+            StableHoldWindow stable;
+            bool ready = false;
+            while (g_running) {
+                tick(sample.pose);
+                const Pose measured = active.measured();
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - begin).count();
+                if (elapsed >= 6.0 || (elapsed > 0.3 && distance(measured, sample.target) > 0.14)) break;
+                if (stable.update(elapsed, active.quiet(QUIET_SPEED), measured, other,
+                                  active.hold_torque(), other)) {
+                    ready = true;
+                    break;
+                }
+            }
+            if (!ready || !g_running) {
+                std::cerr << "[calib] 腕部姿态未稳定或偏差过大: " << sample.pose
+                          << " 方向 " << sample.direction << std::endl;
+                g_running = false;
+                break;
+            }
+            active.set_approach(sample.direction);
+            active.set_logging(true);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (g_running && std::chrono::steady_clock::now() < until) {
+                tick(sample.pose);
+                if (distance(active.measured(), sample.target) > 0.14 ||
+                    !active.quiet(QUIET_SPEED)) g_running = false;
+            }
+            active.set_logging(false);
+            logger->flush();
+            if (g_running) {
+                std::cout << "[calib] 腕部采样完成 " << sample.pose << "/6 方向 "
+                          << sample.direction << std::endl;
+            }
+        }
+        if (g_running) {
+            command(static_start, 0);
+            hard_hold(move_left ? static_start : other, move_right ? static_start : other, 0.7, 0);
+        }
+        if (!g_running) {
+            std::cerr << "[calib] 腕部静态采数中止，日志 " << logger->path() << std::endl;
+            return 130;
+        }
+        std::cout << "[calib] 腕部静态采数完成 LOG_PATH=" << logger->path() << std::endl;
+        return 0;
+    }
+
     // Glide the soft-spring setpoint with zero velocity feedforward, so the joint
     // follows from one side and comes to rest without being driven past it.
     auto glide_soft = [&](const Pose& from_l, const Pose& from_r, const Pose& to_l,
@@ -934,6 +1735,8 @@ int main(int argc, char** argv) {
     auto stiffen_in_place = [&](Pose& at_l, Pose& at_r, int traj) {
         at_l = left->measured();
         at_r = right->measured();
+        if (!move_left) at_l = mirror_right(at_r);
+        if (!move_right) at_r = mirror_right(at_l);
         left->set_command(at_l);
         right->set_command(at_r);
         blend_compliance(0.0, GAIN_BLEND_S, traj);
@@ -1202,8 +2005,14 @@ int main(int argc, char** argv) {
         Pose at_r = right->measured();
         left->set_soft_hold(false);
         right->set_soft_hold(false);
+        // Preserve the existing friction scan poses and directions.
+        auto sweep_right = [](const Pose& q) {
+            Pose right = mirror_right(q);
+            right[2] = q[2];
+            return right;
+        };
         // Trapezoid from `lo` to `hi` (dir +1) or back (dir −1) at cruise `speed`.
-        auto pass = [&](const FrictionSweep& sweep, double speed, int dir) {
+        auto pass = [&](const FrictionSweep& sweep, double speed, int dir, int cycle) {
             const double distance = sweep.hi - sweep.lo;
             const double ta = speed / kSweepAccel;
             const double total = distance / speed + ta;
@@ -1231,10 +2040,10 @@ int main(int argc, char** argv) {
                 q_l[sweep.joint] = dir > 0 ? sweep.lo + s : sweep.hi - s;
                 dq_l[sweep.joint] = dir * v;
                 const bool cruise = t >= ta + kSweepSettleS && t <= total - ta - kSweepSettleS;
-                left->set_sweep(friction_logger, sweep.joint, speed, cruise);
-                right->set_sweep(friction_logger, sweep.joint, speed, cruise);
+                left->set_sweep(friction_logger, sweep.joint, speed, cruise, cycle);
+                right->set_sweep(friction_logger, sweep.joint, speed, cruise, cycle);
                 left->set_command(q_l, dq_l);
-                right->set_command(mirror_right(q_l), mirror_right(dq_l));
+                right->set_command(sweep_right(q_l), sweep_right(dq_l));
                 const double now =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 sleep_step(now, 400 + sweep.joint);
@@ -1242,38 +2051,42 @@ int main(int argc, char** argv) {
             left->set_sweep(friction_logger, sweep.joint, speed, false);
             right->set_sweep(friction_logger, sweep.joint, speed, false);
         };
+        bool first = true;
         for (const auto& sweep : kFrictionSweeps) {
+            if (j5_friction && sweep.joint != 4) continue;
             if (!g_running) {
                 break;
             }
             Pose start_l = sweep.base;
             start_l[sweep.joint] = sweep.lo;
-            const Pose start_r = mirror_right(start_l);
+            const Pose start_r = sweep_right(start_l);
             std::cout << "[friction] J" << (sweep.joint + 1) << " 移到起点，扫描 [" << sweep.lo
                       << ", " << sweep.hi << "] rad" << std::endl;
             left->set_sweep(friction_logger, sweep.joint, 0.0, false);
             right->set_sweep(friction_logger, sweep.joint, 0.0, false);
-            const bool first = &sweep == &kFrictionSweeps.front();
             ramp_hard(at_l, at_r, start_l, start_r, 400 + sweep.joint,
                       first ? MAX_JOINT_SPEED : TRANSIT_JOINT_SPEED);
+            first = false;
             hard_hold(start_l, start_r, HARD_SNAP_S, 400 + sweep.joint, /*adaptive=*/true);
-            for (const double speed : kSweepSpeeds) {
-                for (const int dir : {1, -1}) {
-                    if (!g_running) {
-                        break;
+            for (int cycle = 1; cycle <= 3 && g_running; ++cycle) {
+                for (const double speed : kSweepSpeeds) {
+                    for (const int dir : {1, -1}) {
+                        if (!g_running) {
+                            break;
+                        }
+                        std::cout << "[friction] J" << (sweep.joint + 1) << " "
+                                  << "第 " << cycle << "/3 轮 " << (dir > 0 ? "正向" : "反向") << " " << speed << " rad/s"
+                                  << std::endl;
+                        pass(sweep, speed, dir, cycle);
+                        Pose end_l = sweep.base;
+                        end_l[sweep.joint] = dir > 0 ? sweep.hi : sweep.lo;
+                        hard_hold(end_l, sweep_right(end_l), 0.4, 400 + sweep.joint);
                     }
-                    std::cout << "[friction] J" << (sweep.joint + 1) << " "
-                              << (dir > 0 ? "正向" : "反向") << " " << speed << " rad/s"
-                              << std::endl;
-                    pass(sweep, speed, dir);
-                    Pose end_l = sweep.base;
-                    end_l[sweep.joint] = dir > 0 ? sweep.hi : sweep.lo;
-                    hard_hold(end_l, mirror_right(end_l), 0.4, 400 + sweep.joint);
                 }
             }
             at_l = sweep.base;
             at_l[sweep.joint] = sweep.lo;
-            at_r = mirror_right(at_l);
+            at_r = sweep_right(at_l);
             friction_logger->flush();
         }
         left->set_sweep(nullptr, -1, 0.0, false);
@@ -1296,8 +2109,8 @@ int main(int argc, char** argv) {
     const Pose home_r = mirror_right(home_l);
     const int home_traj = waypoints.front().traj_id;
     {
-        const Pose from_l = left->measured();
-        const Pose from_r = right->measured();
+        const Pose from_l = move_left ? left->measured() : mirror_right(right->measured());
+        const Pose from_r = move_right ? right->measured() : mirror_right(left->measured());
         const double duration =
             std::max(ramp_duration(from_l, home_l), ramp_duration(from_r, home_r));
         std::cout << "[calib] 分阶段激励 j7→j1：wrist(1xx) → elbow(2xx) → shoulder(3xx)"

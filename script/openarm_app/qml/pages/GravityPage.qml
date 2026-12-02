@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import OpenArm
 import "../components"
@@ -71,18 +72,41 @@ Flickable {
                     spacing: 4
                     Text { text: "自动微调"; color: Theme.ink; font.pixelSize: 16; font.bold: true }
                     Text {
-                        text: "机械臂会运动，大约 10–15 分钟。腕、肘、肩从两侧接近后软持采数，只小幅调整关节倍率。需要勾选安全确认。"
+                        text: "机械臂会运动。默认 18 姿态快速微调；34 姿态完整采集包含近伸肘侧举 60° 和 90°。保留双向接近及独立验证，只调整倍率/偏置。时长随停稳情况变化，需要勾选安全确认。"
                         color: Theme.muted
                         font.pixelSize: 13
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
                 }
+                ComboBox {
+                    id: calibrationProfile
+                    objectName: "calibrationProfile"
+                    Layout.preferredWidth: 200
+                    model: ["快速微调 · 18 姿态", "完整采集 · 34 姿态"]
+                    enabled: console.canMaintain
+                }
                 ActionButton {
                     text: "开始微调"
                     tone: "primary"
                     enabled: console.canMaintain
-                    onClicked: console.autoCalib()
+                    onClicked: console.autoCalib(calibrationProfile.currentIndex === 0 ? "quick" : "full")
+                }
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                CheckBox {
+                    text: "左臂已装相机"
+                    checked: console.accessoryState.left.present
+                    enabled: console.canMaintain
+                    onClicked: console.setAccessoryPresent("left", checked)
+                }
+                CheckBox {
+                    text: "右臂已装相机"
+                    checked: console.accessoryState.right.present
+                    enabled: console.canMaintain
+                    onClicked: console.setAccessoryPresent("right", checked)
                 }
             }
         }
@@ -104,7 +128,7 @@ Flickable {
                     spacing: 4
                     Text { text: "惯量标定"; color: Theme.ink; font.pixelSize: 16; font.bold: true }
                     Text {
-                        text: "不动臂。用最近一次自动微调的两侧日志辨识质量与质心。先看误差预览，确认后才写入。"
+                        text: "不动臂。用完整采集（34 姿态）的两侧日志辨识质量与质心。先看误差预览，确认后才写入。"
                         color: Theme.muted
                         font.pixelSize: 13
                         wrapMode: Text.WordWrap
@@ -118,6 +142,7 @@ Flickable {
                 }
             }
         }
+
 
         Card {
             Layout.fillWidth: true
@@ -136,18 +161,23 @@ Flickable {
                     spacing: 4
                     Text { text: "摩擦辨识"; color: Theme.ink; font.pixelSize: 16; font.bold: true }
                     Text {
-                        text: "机械臂会运动，大约 8–10 分钟。逐个关节按三档速度正反向转动，拟合库仑与黏性摩擦。通过的关节打 85 折并把换向陡度写成 8；超过上限的保留原值。确认后写入配置。重力补偿目前不下发这些摩擦力矩。需要勾选安全确认。"
+                        text: "双臂先进入采样姿态。每轴三档恒速，每档往返三次；用独立往返验证库仑与黏性摩擦，预览后确认写入。在拖动示教页可随时启用或退出摩擦补偿。需要勾选安全确认。"
                         color: Theme.muted
                         font.pixelSize: 13
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
                 }
+                ComboBox {
+                    id: frictionScope
+                    model: ["两臂全部关节", "仅两侧 J5"]
+                    enabled: console.canMaintain
+                }
                 ActionButton {
                     text: "辨识摩擦"
                     tone: "primary"
                     enabled: console.canMaintain
-                    onClicked: console.identifyFriction()
+                    onClicked: console.identifyFriction(frictionScope.currentIndex === 1)
                 }
             }
         }

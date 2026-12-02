@@ -91,7 +91,7 @@ void apply_gravity_model(Dynamics* dynamics, const GravityModel& model, const st
         (side == "left") ? model.wrist_camera_offset_left : model.wrist_camera_offset_right;
     dynamics->SetWristCameraMass(wrist_camera_mass_for(model, side), side == "left",
                                off[0], off[1], off[2]);
-    dynamics->SetDistalMassGains(model.distal_ee_gain, model.distal_cam_gain);
+    dynamics->SetDistalMassGains(model.distal_ee_gain, wrist_camera_gains_for(model, side));
 }
 
 bool load_gravity_yaml_file(const std::string& path, GravityTune* left, GravityTune* right,

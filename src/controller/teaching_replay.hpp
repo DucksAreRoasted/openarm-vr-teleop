@@ -1,6 +1,8 @@
 #pragma once
 
 #include <controller/gripper_follow.hpp>
+#include <controller/replay_feedback.hpp>
+#include <controller/gripper_events.hpp>
 #include <controller/s_curve.hpp>
 #include <algorithm>
 #include <array>
@@ -17,6 +19,8 @@ public:
     struct Sample { double time; Pose position{}, velocity{}; };
     void load(const std::string& path) {
         frames_.clear();
+        bound_control_points_ = false;
+        events_ = {};
         std::ifstream file(path);
         if (!file) throw std::runtime_error("cannot open trajectory: " + path);
         std::string line;
@@ -70,13 +74,20 @@ public:
     // Encoder readings can sit a few degrees past a stop; clamp those onto the
     // stroke. A larger miss is a unit or recording error and is still rejected.
     size_t convert_grippers(bool source_meters, bool simulation) {
-        const double tolerance = source_meters ? 0.002 : 0.08;
+        // Free-drag motor feedback can pass the commanded open stop. Accept it
+        // only while the stop is reachable within the follower deflection limit.
+        const double open_tolerance = source_meters ? 0.002 : GripperFollow::max_motor_deflection_rad;
+        const double closed_tolerance = source_meters ? 0.002 : 0.08;
         size_t clamped = 0;
         for (auto& frame : frames_) for (size_t i : {7u, 15u}) {
             const double lo = source_meters ? 0 : -.98, hi = source_meters ? .044 : .62;
             double q = frame.position[i];
-            if (q < lo - tolerance || q > hi + tolerance) {
-                throw std::runtime_error("gripper outside selected source units/stroke");
+            if (q < lo - open_tolerance || q > hi + closed_tolerance) {
+                throw std::runtime_error(std::string(i == 7 ? "left" : "right") +
+                    " gripper outside selected source units/stroke at t=" + std::to_string(frame.time) +
+                    " s: q=" + std::to_string(q) + (source_meters ? " m" : " rad") +
+                    " accepted=[" + std::to_string(lo - open_tolerance) + "," +
+                    std::to_string(hi + closed_tolerance) + "]");
             }
             if (q < lo || q > hi) {
                 q = std::clamp(q, lo, hi);
@@ -92,6 +103,23 @@ public:
         invalidate_spline();
         return clamped;
     }
+    void use_gripper_events(bool meters, bool simulation, const std::array<GripperEvents::Initial,2>& initial) {
+        for (auto& frame : frames_) {
+            for (size_t side = 0; side < 2; ++side) {
+                double& q = frame.position[8*side+7];
+                const double closure = meters ? q / .044 : (q + .98) / 1.6;
+                try {
+                    events_[side].observe(frame.time, closure, initial[side],
+                                          simulation ? 0 : -.98, simulation ? .044 : .62);
+                } catch (const std::runtime_error& error) {
+                    throw std::runtime_error(std::string(side ? "右夹爪：" : "左夹爪：") + error.what());
+                }
+                q = events_[side].sample(frame.time).position;
+            }
+        }
+        invalidate_spline();
+    }
+    const auto& gripper_events() const { return events_; }
     size_t validate_limits(const Pose& lower, const Pose& upper) {
         size_t normalized = 0;
         for (size_t row = 0; row < frames_.size(); ++row) for (size_t i = 0; i < 16; ++i) {
@@ -119,10 +147,21 @@ public:
     // so playback speed matches the recording. End velocity is 0; interior
     // velocity is continuous. The 5 ms replay loop samples this directly.
     Sample sample(double time) const {
+        auto result = sample_recording(time);
+        for (size_t side = 0; side < 2; ++side) {
+            if (events_[side].events.empty()) continue;
+            const auto grip = events_[side].sample(time);
+            result.position[side*8+7] = grip.position;
+            result.velocity[side*8+7] = grip.velocity;
+        }
+        return result;
+    }
+private:
+    Sample sample_recording(double time) const {
         if (frames_.empty() || !std::isfinite(time)) throw std::runtime_error("invalid replay sample");
         ensure_spline();
         if (time <= 0) return endpoint(frames_.front());
-        if (time >= duration()) return endpoint(frames_.back());
+        if (time >= frames_.back().time) return endpoint(frames_.back());
         auto high = std::upper_bound(frames_.begin(), frames_.end(), time,
                                     [](double t, const Sample& frame) { return t < frame.time; });
         const auto& b = *high;
@@ -142,7 +181,77 @@ public:
         }
         return out;
     }
-    double duration() const { return frames_.back().time; }
+public:
+    double duration() const {
+        double end = frames_.back().time;
+        for (const auto& jaw : events_) {
+            if (!jaw.events.empty()) end = std::max(end, jaw.events.back().time + jaw.events.back().duration);
+        }
+        return end;
+    }
+    // Fit a smooth timing path to measured positions. A shorter knot spacing is
+    // retained locally wherever the fit would exceed the encoder-space tolerance.
+    TeachingTrajectory timing_path(double tolerance) const {
+        TeachingTrajectory fit;
+        fit.events_ = events_;
+        fit.bound_control_points_ = true;
+        // Small encoder fluctuations at a knot can dominate the curvature
+        // (and hence timing) of both arms. Average in source time, keeping
+        // endpoints exact and every retained knot inside the original fit budget.
+        ensure_spline();
+        auto filtered = frames_;
+        constexpr double radius = .05;
+        size_t first = 0;
+        for (size_t i = 1; i+1 < size(); ++i) {
+            const double t = frames_[i].time;
+            while (frames_[first].time < t-radius) ++first;
+            Pose sum{};
+            double weights = 0;
+            for (size_t k = first; k < size() && frames_[k].time < t+radius; ++k) {
+                const double width = std::min(t+radius, k+1<size() ? (frames_[k+1].time+frames_[k].time)*.5 : frames_[k].time)
+                                   - std::max(t-radius, k>0 ? (frames_[k-1].time+frames_[k].time)*.5 : frames_[k].time);
+                const double weight = width*(1-std::abs(frames_[k].time-t)/radius);
+                for (size_t j=0; j<16; ++j) sum[j] += weight*frames_[k].position[j];
+                weights += weight;
+            }
+            if (weights <= 0) continue;
+            for (size_t j=0; j<16; ++j) {
+                if (j%8==7) continue;
+                const double raw = frames_[i].position[j];
+                filtered[i].position[j] = std::clamp(sum[j]/weights, std::max(joint_min_[j], raw-.7*tolerance),
+                                                     std::min(joint_max_[j], raw+.7*tolerance));
+            }
+        }
+        std::vector<size_t> knots{0};
+        for (size_t i = 1; i+1 < size(); ++i) {
+            if (frames_[i].time - frames_[knots.back()].time >= .15) knots.push_back(i);
+        }
+        knots.push_back(size()-1);
+        for (;;) {
+            fit.frames_.clear();
+            for (size_t i : knots) fit.frames_.push_back(filtered[i]);
+            fit.invalidate_spline();
+            std::vector<size_t> next{0};
+            for (size_t k = 1; k < knots.size(); ++k) {
+                size_t split = 0;
+                double worst = tolerance;
+                for (size_t i = knots[k-1]+1; i < knots[k]; ++i) {
+                    const auto approx = fit.sample_recording(frames_[i].time);
+                    for (size_t j = 0; j < 16; ++j) {
+                        if (j%8 == 7) continue;
+                        const double error = std::abs(approx.position[j]-frames_[i].position[j]);
+                        if (error > worst) { worst = error; split = i; }
+                    }
+                }
+                if (split) next.push_back(split);
+                next.push_back(knots[k]);
+            }
+            if (next.size() == knots.size()) return fit;
+            knots.swap(next);
+        }
+    }
+    const Sample& knot(size_t i) const { return frames_.at(i); }
+    double knot_slope(size_t i, size_t j) const { ensure_spline(); return slopes_[j][i]; }
     size_t size() const { return frames_.size(); }
 private:
     static std::vector<std::string> split(const std::string& line) {
@@ -181,9 +290,28 @@ private:
         for (size_t joint = 0; joint < 16; ++joint) {
             std::vector<double> values(frames_.size());
             for (size_t row = 0; row < frames_.size(); ++row) values[row] = frames_[row].position[joint];
-            slopes_[joint] = openarm::scurve::clamped_cubic_slopes(times, values);
+            auto& slope = slopes_[joint];
+            slope = openarm::scurve::clamped_cubic_slopes(times, values);
+            if (bound_control_points_) {
+                for (size_t i = 1; i < values.size(); ++i) {
+                    // Ordered Bezier controls keep each monotone move between its
+                    // own endpoints and force zero slope at a direction reversal.
+                    const double secant = (values[i]-values[i-1])/(times[i]-times[i-1]);
+                    for (size_t k : {i-1,i}) {
+                        if (slope[k]*secant <= 0) slope[k] = 0;
+                    }
+                    const double sum = std::abs(slope[i-1])+std::abs(slope[i]);
+                    if (sum > 3*std::abs(secant)) {
+                        const double scale = 3*std::abs(secant)/sum;
+                        slope[i-1] *= scale;
+                        slope[i] *= scale;
+                    }
+                }
+            }
         }
     }
+    bool bound_control_points_ = false;
+    std::array<GripperEvents,2> events_;
     std::vector<Sample> frames_;
     mutable std::array<std::vector<double>, 16> slopes_{};
     mutable Pose joint_min_{}, joint_max_{};
@@ -194,19 +322,20 @@ public:
     using Pose = TeachingTrajectory::Pose;
     TeachingReplayReference(Pose initial, Pose lower, Pose upper)
         : position_(initial), lower_(lower), upper_(upper) {}
-    // Timed startup samples go straight to the common follower Control, just as
-    // in Quest. Its safety filter, torque and feedback checks remain active.
-    void follow_startup(const TeachingTrajectory::Sample& goal, double dt) {
+    // Send coordinated path samples through the common follower, preserving its
+    // torque, feedback and gripper contact checks.
+    void follow_path(const TeachingTrajectory::Sample& goal, const Pose& measured,
+                        const Pose& measured_velocity, double dt) {
         if (!std::isfinite(dt) || dt <= 0 || dt > .05) throw std::runtime_error("replay servo deadline missed");
         for (size_t i = 0; i < 16; ++i) {
             if (!std::isfinite(goal.position[i]) || !std::isfinite(goal.velocity[i]) ||
                 goal.position[i] < lower_[i] || goal.position[i] > upper_[i]) {
-                throw std::runtime_error("invalid startup reference");
+                throw std::runtime_error("invalid timed path reference");
             }
         }
         position_ = goal.position;
         velocity_ = goal.velocity;
-        grippers_ = {};
+        follow_grippers(goal, measured, measured_velocity, dt);
     }
     void step(const TeachingTrajectory::Sample& goal, const Pose& measured,
               const Pose& measured_velocity, double dt, bool aligning) {
@@ -227,6 +356,13 @@ public:
             position_[i] = std::clamp(next, lower_[i], upper_[i]);
             if (next != position_[i]) velocity_[i] = 0;
         }
+        follow_grippers(goal, measured, measured_velocity, dt);
+    }
+    const Pose& position() const { return position_; }
+    const Pose& velocity() const { return velocity_; }
+private:
+    void follow_grippers(const TeachingTrajectory::Sample& goal, const Pose& measured,
+                         const Pose& measured_velocity, double dt) {
         for (size_t arm = 0; arm < 2; ++arm) {
             const size_t i = arm*8+7;
             const auto command = grippers_[arm].step(goal.position[i], position_[i], velocity_[i],
@@ -234,9 +370,6 @@ public:
             position_[i] = command.position; velocity_[i] = command.velocity;
         }
     }
-    const Pose& position() const { return position_; }
-    const Pose& velocity() const { return velocity_; }
-private:
     Pose position_, lower_, upper_, velocity_{};
     std::array<GripperFollow, 2> grippers_;
 };

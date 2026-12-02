@@ -25,6 +25,34 @@ class CalibrationCoverageTests(unittest.TestCase):
         self.assertFalse(mask[np.isin(traj, [350, 352, 353])].any())
         self.assertTrue(mask[traj == 310].all())
 
+    def test_split_is_stable_when_poses_are_removed_or_reordered(self):
+        from lib.calibration_coverage import FULL_IDS
+        full = np.array(sorted(FULL_IDS))
+        quick = np.array([100, 110, 120, 131, 140, 200, 210, 220, 230,
+                          310, 321, 344, 342, 340, 350, 351, 352, 353])
+        split = dict(zip(full, validation_mask(full)))
+        self.assertFalse(split[360])
+        self.assertTrue(split[361])
+        for plan in (quick, quick[::-1], quick[quick != 110]):
+            np.testing.assert_array_equal(validation_mask(plan), [split[i] for i in plan])
+        for stage in (1, 2, 3):
+            flags = validation_mask(quick)[quick // 100 == stage]
+            self.assertTrue(flags.any())
+            self.assertTrue((~flags).any())
+
+    def test_quick_plan_fits_with_independent_validation(self):
+        from lib.runtime_gravity_fit import fit_runtime
+        data, gravity, params = two_sided_fixture(np.full(7, 0.2))
+        old_ids = sorted(set(data["traj"]))
+        quick = [100, 110, 120, 131, 140, 200, 210, 220, 230,
+                 310, 321, 344, 342, 340, 350, 351, 352, 353]
+        original = data["traj"].copy()
+        for old, new in zip(old_ids, quick):
+            data["traj"][original == old] = new
+        _, reports = fit_runtime(data, gravity, params)
+        self.assertTrue(all(row["poses"] == 18 for row in reports))
+        self.assertTrue(all(row["accepted"] for row in reports))
+
     def test_requires_both_approaches_on_both_arms(self):
         from lib.runtime_gravity_fit import fit_runtime
         data, gravity, params = self.fixture()

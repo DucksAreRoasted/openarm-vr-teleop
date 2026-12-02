@@ -6,6 +6,9 @@
 using namespace gravity_calibration;
 
 int main() {
+    const Pose probe{0.1, -0.2, 0.3, 0.4, 0.5, -0.6, 0.7};
+    const Pose expected{-0.1, 0.2, -0.3, 0.4, -0.5, 0.6, -0.7};
+    assert(mirror_right(probe) == expected);
     std::set<int> ids;
     for (const auto& point : kLeftWaypoints) {
         assert(ids.insert(point.traj_id).second);
@@ -31,6 +34,19 @@ int main() {
         }
     }
     for (int id : {350, 351, 352, 353}) assert(ids.count(id));
+    const auto quick = calibration_waypoints();
+    assert(quick.size() == 18);
+    assert(calibration_waypoints(true).size() == 34);
+    std::array<int, 3> stages{};
+    std::set<int> quick_ids;
+    for (const auto& point : quick) {
+        assert(ids.count(point.traj_id));
+        assert(quick_ids.insert(point.traj_id).second);
+        ++stages[point.traj_id / 100 - 1];
+    }
+    assert((stages == std::array<int, 3>{5, 4, 9}));
+    for (int id : {350, 351, 352, 353}) assert(quick_ids.count(id));
+    assert(quick.front().traj_id == 100);
     Pose zero{}, q{}, torque{};
     StableHoldWindow stable;
     bool complete = false;

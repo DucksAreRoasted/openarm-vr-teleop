@@ -31,16 +31,10 @@ public:
         std::copy(lo.begin(), lo.end(), lower.begin());
         std::copy(hi.begin(), hi.end(), upper.begin());
         lower[7] = -0.98; upper[7] = 0.62;
-        can_.reset(openarm_init::OpenArmInitializer::initialize_openarm(can, false));
+        can_ = openarm_init::OpenArmInitializer::open_bus(can, DEFAULT_MOTOR_CONFIG);
         hardware_ = std::make_shared<CanTeleopHardware>(can_.get());
-        try {
-            if (can_) wait_for_feedback();
-            read();
-            configure_control();
-        } catch (...) {
-            hardware_->disable_all();
-            throw;
-        }
+        openarm_init::recover_before_enable_if_requested(can_.get());
+        configure_control();
     }
     // In-memory/simulation backend for validating the real replay command path.
     ReplayArm(const std::string& side, std::shared_ptr<TeleopHardware> hardware,
@@ -62,10 +56,82 @@ public:
             try { hardware_->disable_all(); } catch (...) {}
         }
     }
-    void read() {
+    void enable_neutral() {
+        if (!can_) return;
+        can_->enable_all();
+        openarm_init::send_neutral_current_position_commands(can_.get(), 1);
+    }
+
+    // Request both buses before draining either one. Reject a cached reply
+    // from a previous cycle even when it is still inside the normal age limit.
+    static void capture_pair(ReplayArm& left, ReplayArm& right) {
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(50);
+        std::string missing_side;
+        do {
+            for (auto* arm : {&left, &right}) if (arm->can_) arm->can_->recv_all(0);
+            const auto since = Clock::now();
+            for (auto* arm : {&left, &right}) if (arm->can_) arm->can_->refresh_all();
+            const auto fresh = [since](const auto& motors) {
+                return std::all_of(motors.begin(), motors.end(), [since](const auto& motor) {
+                    return motor.last_state_received() >= since;
+                });
+            };
+            do {
+                missing_side.clear();
+                for (auto* arm : {&left, &right}) {
+                    if (!arm->can_) continue;
+                    arm->can_->recv_all(200);
+                    if (!fresh(arm->can_->get_arm().get_motors()) ||
+                        !fresh(arm->can_->get_gripper().get_motors())) missing_side = arm->side_;
+                }
+                if (Clock::now()-since > std::chrono::milliseconds(5)) {
+                    missing_side = "dual-arm capture deadline";
+                    break;
+                }
+            } while (!missing_side.empty());
+            if (missing_side.empty()) break;
+        } while (Clock::now() < deadline);
+        if (!missing_side.empty())
+            throw std::runtime_error("replay: no synchronized takeover feedback: " + missing_side);
+        left.read_cached();
+        right.read_cached();
+        for (auto* arm : {&left, &right}) {
+            auto hold = arm->measured;
+            for (auto& joint : hold) { joint.velocity = 0; joint.effort = 0; }
+            arm->control_->ResetSafetyFilter(hold);
+            arm->hold_takeover(arm->pose(), 0);
+        }
+    }
+
+    void hold_takeover(const Pose& target, double seconds) {
+        const double u = std::clamp(seconds/.5, 0.0, 1.0);
+        const double gain = u*u*(3-2*u);
+        for (size_t j=0; j<nominal_kp_.size(); ++j) control_->Kp_[j] = gain*nominal_kp_[j];
+        set_diagnostic_context(target,1,0);
+        send(target,{});
+    }
+
+    void update_playback_gains(bool playing, double dt) {
+        if (side_ != "right") return;
+        wrist_gain_mix_ += std::clamp((playing ? 1.0 : 0.0)-wrist_gain_mix_, -dt/.3, dt/.3);
+        const double scale = 1.0 + .10*wrist_gain_mix_;
+        for (size_t j : {4u, 6u}) {
+            control_->Kp_[j] = nominal_kp_[j]*scale;
+            control_->Kd_[j] = nominal_kd_[j]*std::sqrt(scale);
+        }
+    }
+    double gripper_command() const {
+        return control_->GetLastMitCommand().at(7).position;
+    }
+    void read(bool playing_recording = false) {
         // These motors may report only in response to an explicit status request.
         if (can_) can_->refresh_all();
         hardware_->recv_all(1000);
+        read_cached(playing_recording);
+    }
+private:
+    void read_cached(bool playing_recording = false) {
         if (can_) {
             validate_feedback(can_->get_arm().get_motors());
             validate_feedback(can_->get_gripper().get_motors());
@@ -79,9 +145,10 @@ public:
         for (size_t i = 0; i < 8; ++i) {
             const auto& m = measured[i];
             validate_replay_feedback(side_, i,
-                                     m.position, m.velocity, m.effort, lower[i], upper[i]);
+                                     m.position, m.velocity, m.effort, lower[i], upper[i], playing_recording);
         }
     }
+public:
     Pose pose() const {
         Pose q{};
         for (size_t i = 0; i < 8; ++i) q[i] = measured[i].position;
@@ -104,7 +171,9 @@ public:
                 target[i]<lower[i] || target[i]>upper[i] ||
                 std::abs(target[i]-measured[i].position) > (i==7 ? .201 : .45)) {
                 throw std::runtime_error("replay: invalid target/tracking error on " +
-                    side_ + " joint " + std::to_string(i+1));
+                    side_ + " joint " + std::to_string(i+1) + " target=" + std::to_string(target[i]) +
+                    " measured=" + std::to_string(measured[i].position) + " rad, target_velocity=" +
+                    std::to_string(velocity[i]) + " rad/s");
             }
             reference[i].position=target[i]; reference[i].velocity=velocity[i];
         }
@@ -131,30 +200,10 @@ private:
         control_->SetGripperFriction(model_.gripper_friction_fc, model_.gripper_friction_fv,
                                      model_.gripper_friction_k);
         control_->BindCanBus(can_.get());
-        if (!control_->SeedHoldMeasured()) throw std::runtime_error("replay: failed to seed follower hold");
-    }
-    void wait_for_feedback() {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        std::string last_error;
-        do {
-            can_->refresh_all();
-            // recv_all stops draining when the queue is momentarily empty. Allow
-            // separately arriving replies from all eight motors before checking.
-            for (int i = 0; i < 5; ++i) {
-                can_->recv_all(2000);
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            try {
-                validate_feedback(can_->get_arm().get_motors());
-                validate_feedback(can_->get_gripper().get_motors());
-                std::cout << "[replay] " << side_ << " can=" << can_name_
-                          << " all 8 motors have fresh feedback" << std::endl;
-                return;
-            } catch (const std::exception& error) {
-                last_error = error.what();
-            }
-        } while (std::chrono::steady_clock::now() < deadline);
-        throw std::runtime_error("replay: startup feedback wait failed (1s): " + last_error);
+        // GripperFollow owns contact, release and the bounded spring during replay.
+        control_->UseExternalGripperHold();
+        nominal_kp_ = control_->Kp_;
+        nominal_kd_ = control_->Kd_;
     }
     template <class Motors> void validate_feedback(const Motors& motors) {
         for (const auto& m : motors) {
@@ -176,6 +225,8 @@ private:
     void apply_model() {
         configure_follower_gravity_model(dynamics_.get(), model_, side_);
     }
+    std::vector<double> nominal_kp_, nominal_kd_;
+    double wrist_gain_mix_ = 0;
     std::string side_;
     std::string can_name_;
     std::shared_ptr<Dynamics> dynamics_;

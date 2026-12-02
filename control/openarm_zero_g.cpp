@@ -68,7 +68,7 @@ void apply_gravity_model(Dynamics* dynamics, const GravityModel& model, const st
     const auto& off =
         (side == "left") ? model.wrist_camera_offset_left : model.wrist_camera_offset_right;
     dynamics->SetWristCameraMass(wrist_camera_mass_for(model, side), side == "left", off[0], off[1], off[2]);
-    dynamics->SetDistalMassGains(model.distal_ee_gain, model.distal_cam_gain);
+    dynamics->SetDistalMassGains(model.distal_ee_gain, wrist_camera_gains_for(model, side));
 }
 
 
@@ -223,6 +223,7 @@ public:
         std::array<double, 7> tau{};
         double grip = 0.0;
         double grip_dq = 0.0;
+        std::chrono::steady_clock::time_point received{};
         bool ok = false;
     };
 
@@ -234,6 +235,7 @@ public:
         out.tau = measured_tau_;
         out.grip = gripper_;
         out.grip_dq = gripper_vel_;
+        out.received = last_received_;
         out.ok = enabled_ && !fault_;
         return out;
     }
@@ -259,7 +261,8 @@ public:
         return verdict.ok;
     }
 
-    bool track(const std::array<double, 8>& q, const std::array<double, 8>& dq) {
+    bool track(const std::array<double, 8>& q, const std::array<double, 8>& dq,
+               std::array<double, 7>* errors = nullptr) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!enabled_ || fault_ || track_kp_.size() < 8 || track_kd_.size() < 8) {
             return false;
@@ -295,10 +298,15 @@ public:
         }
         hardware_->recv_all(1000);
         read_locked();
+        if (errors) {
+            for (size_t j = 0; j < measured_.size(); ++j) {
+                (*errors)[j] = std::abs(q[j] - measured_[j]);
+            }
+        }
         return true;
     }
 
-    void step(double t_sec) {
+    void step(double t_sec, double friction_blend) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!enabled_ || fault_) {
             return;
@@ -319,7 +327,6 @@ public:
         std::array<double, 7> gravity{};
         std::array<double, 7> zero{};
 
-        // τ = ff_gain*(scale*G(q)+bias), kp=kd=0. Friction is not added.
         // Apply the scale/bias retained or updated by automatic/manual refinement.
         dynamics_->GetGravity(measured_.data(), gravity.data());
         std::array<double, 7> tau_ff{};
@@ -329,8 +336,8 @@ public:
         // without adding a position spring (still kp=0).
         const double wrist_kd = std::clamp(model_.wrist_zero_g_kd, 0.0, 1.5);
         for (size_t index = 0; index < measured_.size(); ++index) {
-            tau_ff[index] = compose_tau_ff(gravity[index], tune_, index, measured_vel_[index],
-                                           model_.ff_gain);
+            tau_ff[index] = drag_tau_ff(gravity[index], tune_, index, measured_vel_[index],
+                                        model_.ff_gain, friction_blend);
         }
         for (size_t index = 0; index < measured_.size(); ++index) {
             const double kd = (index >= 4) ? wrist_kd : 0.0;
@@ -358,6 +365,7 @@ private:
     void read_locked() {
         const auto motors = hardware_->get_arm().get_motors();
         for (size_t index = 0; index < motors.size() && index < measured_.size(); ++index) {
+            last_received_ = std::max(last_received_, motors[index].last_state_received());
             measured_[index] = motors[index].get_position();
             measured_vel_[index] = motors[index].get_velocity();
             measured_tau_[index] = motors[index].get_torque();
@@ -365,11 +373,13 @@ private:
         if (motors.size() >= 7 && joint_angle_stream_) joint_angle_stream_->update(measured_);
         const auto gripper = hardware_->get_gripper().get_motors();
         if (!gripper.empty()) {
+            last_received_ = std::max(last_received_, gripper.front().last_state_received());
             gripper_ = gripper.front().get_position();
             gripper_vel_ = gripper.front().get_velocity();
         }
     }
 
+    std::chrono::steady_clock::time_point last_received_{};
     std::unique_ptr<JointAngleStream> joint_angle_stream_;
     std::string side_;
     GravityTune tune_;
@@ -425,24 +435,21 @@ public:
         return requested;
     }
 
+    bool friction_requested = false;
+
     bool recording() const { return file_.is_open(); }
 
     void write(const ArmZeroG::Sample& left, const ArmZeroG::Sample& right) {
         if (!file_.is_open() || !left.ok || !right.ok) {
             return;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (!timing_) {
-            t0_ = now;
-            timing_ = true;
-            last_t_ = -1.0;
-        }
-        double t = std::chrono::duration<double>(now - t0_).count();
-        if (t <= last_t_) {
-            t = last_t_ + 1e-4;
-        }
-        last_t_ = t;
-        file_ << std::setprecision(9) << t;
+        if (left.received <= last_left_ || right.received <= last_right_) return;
+        last_left_ = left.received;
+        last_right_ = right.received;
+        const auto now = std::max(left.received, right.received);
+        if (rows_ == 0) t0_ = now;
+        const double t = std::chrono::duration<double>(now - t0_).count();
+        file_ << std::setprecision(12) << t;
         write_arm(left);
         write_arm(right);
         file_ << "\n";
@@ -527,8 +534,8 @@ private:
             std::cout << "  merged : " << csv_path_ << std::endl;
         }
         rows_ = 0;
-        timing_ = false;
-        last_t_ = -1.0;
+        last_left_ = {};
+        last_right_ = {};
     }
 
     void handle(const std::string& message) {
@@ -542,6 +549,10 @@ private:
         }
         for (char& c : cmd) {
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (cmd == "friction" && (arg == "on" || arg == "off")) {
+            friction_requested = arg == "on";
+            return;
         }
         if (cmd == "home") {
             if (file_.is_open() || motion_busy_) {
@@ -586,7 +597,7 @@ private:
             file_ << "\n";
             std::cout << "[quest-ui] recording segment " << folder << " -> " << session_dir_
                       << std::endl;
-            std::cout << "  source=measured q/dq with wall-clock timestamps" << std::endl;
+            std::cout << "  source=measured q/dq with monotonic CAN receive timestamps" << std::endl;
         } else if (cmd == "stop") {
             if (!file_.is_open()) {
                 std::cerr << "[drag-teach] 当前没有在记录" << std::endl;
@@ -602,10 +613,9 @@ private:
     std::string session_dir_;
     std::string csv_path_;
     std::size_t rows_ = 0;
-    bool timing_ = false;
     bool home_request_ = false;
     bool motion_busy_ = false;
-    double last_t_ = -1.0;
+    std::chrono::steady_clock::time_point last_left_{}, last_right_{};
     std::chrono::steady_clock::time_point t0_{};
 };
 
@@ -641,8 +651,7 @@ int main(int argc, char** argv) {
     GravityModel model;
     if (!load_gravity_yaml(yaml, &left_tune, &right_tune, &model)) {
         std::cerr << "[zero-g] 读不到 " << yaml << "，用解析默认（scale=1 + 指尖质量）" << std::endl;
-        seed_default_friction(&left_tune);
-        seed_default_friction(&right_tune);
+        // No identified coefficients available; keep the default zero friction.
     } else {
         // Loaded friction values, including explicit zeros, are authoritative.
         std::cout << "[zero-g] 已加载 " << yaml << " urdf_scale=" << model.urdf_scale
@@ -655,13 +664,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::cout << "[zero-g] 日志：" << logger->path() << std::endl;
-    std::cout << "[zero-g] 模式：kp=0 kd=0，τ=ff_gain*(scale*G+bias)，不加摩擦。"
+    std::cout << "[zero-g] 拖动模式：重力补偿开启，摩擦补偿默认关闭。"
               << std::endl;
     std::cout << "[zero-g] 拖动示教：托住后在控制台点开始录制，记下的是编码器实测关节。"
               << std::endl;
 
     DragTeachRecorder teach(root + "/recordings/sessions");
-    teach.open_udp();
+    const bool control_port_ready = teach.open_udp();
 
     std::unique_ptr<ArmZeroG> left;
     std::unique_ptr<ArmZeroG> right;
@@ -690,11 +699,17 @@ int main(int argc, char** argv) {
     bool homing = false;
     bool holding_home = false;
     TeachingTrajectory::Sample home_hold{};
+    double within_target_since = -1.0;
+    double next_error_report = 0.0;
+    bool home_confirmed = false;
     double home_t = 0.0;
     auto home_clock = std::chrono::steady_clock::now();
 
     const auto t0 = std::chrono::steady_clock::now();
     auto next = t0;
+    double friction_blend = 0.0;
+    double last_tick = 0.0;
+    std::string reported_friction;
     while (g_running) {
         if (g_reload.exchange(false)) {
             GravityTune l;
@@ -751,6 +766,14 @@ int main(int argc, char** argv) {
                 std::cerr << "[drag-teach] 无法前往起手姿势：" << error.what() << std::endl;
             }
         }
+        const bool dragging = !homing && (!holding_home || teach.recording());
+        if (!dragging) {
+            teach.friction_requested = false;
+            friction_blend = 0.0;
+        } else {
+            friction_blend = drag_friction_blend(friction_blend, teach.friction_requested, t - last_tick);
+        }
+        last_tick = t;
         if (homing && startup) {
             const auto now = std::chrono::steady_clock::now();
             home_t += std::max(0.0, std::chrono::duration<double>(now - home_clock).count());
@@ -783,8 +806,11 @@ int main(int argc, char** argv) {
                 home_hold.velocity.fill(0);
                 homing = false;
                 holding_home = true;
+                home_confirmed = false;
+                within_target_since = -1.0;
+                next_error_report = t + 1.0;
                 startup.reset();
-                std::cout << "[drag-teach] 已到达起手姿势，保持左右镜像。点开始录制后松开，即可拖动。"
+                std::cout << "[drag-teach] 轨迹已结束，保持末帧并核对双臂位置。"
                           << std::endl;
             }
         } else if (holding_home && !teach.recording()) {
@@ -797,8 +823,30 @@ int main(int argc, char** argv) {
                     left_q[static_cast<size_t>(i)] = home_hold.position[static_cast<size_t>(i)];
                     right_q[static_cast<size_t>(i)] = home_hold.position[static_cast<size_t>(8 + i)];
                 }
-                if (!left->track(left_q, left_dq) || !right->track(right_q, right_dq)) {
+                std::array<double, 7> left_error{}, right_error{};
+                if (!left->track(left_q, left_dq, &left_error) ||
+                    !right->track(right_q, right_dq, &right_error)) {
                     throw std::runtime_error("tracking stopped");
+                }
+                if (!home_confirmed) {
+                    const auto l = std::max_element(left_error.begin(), left_error.end());
+                    const auto r = std::max_element(right_error.begin(), right_error.end());
+                    const double degrees = std::max(*l, *r) * 180.0 / std::acos(-1.0);
+                    if (degrees <= 2.0) {
+                        if (within_target_since < 0.0) within_target_since = t;
+                        if (t - within_target_since >= 0.3) {
+                            home_confirmed = true;
+                            std::cout << "[drag-teach] 已到达起手姿势，双臂七轴均在目标 2° 内持续 0.3 秒。点开始录制后松开。" << std::endl;
+                        }
+                    } else {
+                        within_target_since = -1.0;
+                        if (t >= next_error_report) {
+                            std::cout << "[drag-teach] 等待起手姿势到位：" << (*l >= *r ? "左 J" : "右 J")
+                                      << 1 + (*l >= *r ? l - left_error.begin() : r - right_error.begin())
+                                      << " 距目标 " << degrees << "°" << std::endl;
+                            next_error_report = t + 2.0;
+                        }
+                    }
                 }
             } catch (const std::exception& error) {
                 holding_home = false;
@@ -809,11 +857,21 @@ int main(int argc, char** argv) {
                 holding_home = false;
                 std::cout << "[drag-teach] 已松开起手姿势，可以拖动" << std::endl;
             }
-            left->step(t);
-            right->step(t);
+            left->step(t, friction_blend);
+            right->step(t, friction_blend);
             teach.write(left->sample(), right->sample());
         }
-        next += std::chrono::milliseconds(10);
+        const std::string state = !control_port_ready || !dragging ? "unavailable" :
+            teach.friction_requested ? (friction_blend >= 1.0 ? "on" : "rising") :
+            (friction_blend <= 0.0 ? "off" : "falling");
+        if (state != reported_friction && g_running) {
+            std::cout << "[zero-g] drag_friction=" << state << std::endl;
+            reported_friction = state;
+        }
+        constexpr auto period = std::chrono::milliseconds(10);
+        next += period;
+        const auto finished = std::chrono::steady_clock::now();
+        if (next < finished) next += period * ((finished - next) / period + 1);
         std::this_thread::sleep_until(next);
     }
 

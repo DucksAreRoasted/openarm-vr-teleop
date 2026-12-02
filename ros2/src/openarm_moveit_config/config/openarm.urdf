@@ -142,7 +142,7 @@
     <parent link="openarm_left_link4" />
     <child link="openarm_left_link5" />
     <axis xyz="0 0 1" />
-    <limit effort="7" lower="-2.792527" upper="2.792527" velocity="20.943946" />
+    <limit effort="7" lower="-2.879793266" upper="2.879793266" velocity="20.943946" />
   </joint>
   <link name="openarm_left_link6">
     <visual name="openarm_left_link6_visual_0"><origin rpy="0.0 0.0 0.0" xyz="-0.0375 -0.0 -0.5585" /><geometry><mesh filename="package://openarm_moveit_config/meshes/visual/arm/link6_0.obj" scale="0.001 -0.001 0.001" /></geometry><material name="matte_black" /></visual><visual name="openarm_left_link6_visual_1"><origin rpy="0.0 0.0 0.0" xyz="-0.0375 -0.0 -0.5585" /><geometry><mesh filename="package://openarm_moveit_config/meshes/visual/arm/link6_1.obj" scale="0.001 -0.001 0.001" /></geometry><material name="metal_silver" /></visual><collision name="openarm_left_link6_collision">
@@ -308,7 +308,7 @@
     <parent link="openarm_right_link4" />
     <child link="openarm_right_link5" />
     <axis xyz="0 0 1" />
-    <limit effort="7" lower="-2.792527" upper="2.792527" velocity="20.943946" />
+    <limit effort="7" lower="-2.879793266" upper="2.879793266" velocity="20.943946" />
   </joint>
   <link name="openarm_right_link6">
     <visual name="openarm_right_link6_visual_0"><origin rpy="0.0 0.0 0.0" xyz="-0.0375 -0.0 -0.5585" /><geometry><mesh filename="package://openarm_moveit_config/meshes/visual/arm/link6_0.obj" scale="0.001 0.001 0.001" /></geometry><material name="matte_black" /></visual><visual name="openarm_right_link6_visual_1"><origin rpy="0.0 0.0 0.0" xyz="-0.0375 -0.0 -0.5585" /><geometry><mesh filename="package://openarm_moveit_config/meshes/visual/arm/link6_1.obj" scale="0.001 0.001 0.001" /></geometry><material name="metal_silver" /></visual><collision name="openarm_right_link6_collision">

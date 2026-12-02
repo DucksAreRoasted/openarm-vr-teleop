@@ -108,11 +108,11 @@ class ReplayPreviewTests(unittest.TestCase):
         returned = time.monotonic()
         self.process.stdin.write("prepare\n"); self.process.stdin.flush()
         _, alignment = self.wait_for("[replay] ALIGNING")
-        # Direct connection is dominated by the .044 m gripper movement:
-        # 1.875*.044/.02 = 4.125 seconds, without the 2.6-second startup.
-        self.assertAlmostEqual(float(alignment.split("transition_seconds=")[1]), 4.125, places=3)
+        # Two isolated frames cannot confirm a gripper event. The 1 rad arm
+        # return dominates at 1.875 / 0.6 seconds; startup is skipped.
+        self.assertAlmostEqual(float(alignment.split("transition_seconds=")[1]), 3.125, places=3)
         ready_again, _ = self.wait_for("[replay] READY", timeout=12)
-        self.assertAlmostEqual(ready_again-returned, 4.125, delta=.35)
+        self.assertAlmostEqual(ready_again-returned, 3.125, delta=.35)
         self.wait_for("phase=ready")
 
     def test_ready_holds_startup_end_instead_of_recording_first_frame(self):

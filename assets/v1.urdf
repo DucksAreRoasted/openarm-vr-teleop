@@ -188,7 +188,7 @@
     <parent link="openarm_left_link4"/>
     <child link="openarm_left_link5"/>
     <axis xyz="0 0 1"/>
-    <limit effort="7" lower="-2.792527" upper="2.792527" velocity="20.943946"/>
+    <limit effort="7" lower="-2.879793266" upper="2.879793266" velocity="20.943946"/>
   </joint>
   <link name="openarm_left_link6">
     <visual name="openarm_left_link6_visual">
@@ -402,7 +402,7 @@
     <parent link="openarm_right_link4"/>
     <child link="openarm_right_link5"/>
     <axis xyz="0 0 1"/>
-    <limit effort="7" lower="-2.792527" upper="2.792527" velocity="20.943946"/>
+    <limit effort="7" lower="-2.879793266" upper="2.879793266" velocity="20.943946"/>
   </joint>
   <link name="openarm_right_link6">
     <visual name="openarm_right_link6_visual">

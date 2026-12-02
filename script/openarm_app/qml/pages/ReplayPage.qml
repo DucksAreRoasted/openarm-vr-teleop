@@ -87,6 +87,12 @@ Flickable {
                     Layout.fillWidth: true
                     onActivated: console.replay.setUnitsIndex(currentIndex)
                 }
+                Text { text: "夹爪开合"; color: Theme.muted }
+                ActionButton {
+                    text: "预览事件"
+                    enabled: console.replay.canEditSetup
+                    onClicked: console.replay.previewGripEvents()
+                }
                 Text { text: "播放次数"; color: Theme.muted }
                 RowLayout {
                     enabled: console.replay.canEditRepeat
@@ -106,7 +112,7 @@ Flickable {
             }
 
             Text {
-                text: "仿真预览直接从首帧循环。真机每遍之间保持使能并慢速返回首帧，返回路径需要确认没有障碍。"
+                text: "仿真预览直接从首帧循环。含同期反馈的 VR 真机片段按录制时间和所选倍率回放，其他轨迹按位置优先同步减速。每遍之间保持使能并慢速返回首帧。"
                 color: Theme.muted
                 font.pixelSize: 13
                 wrapMode: Text.WordWrap

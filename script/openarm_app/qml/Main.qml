@@ -24,6 +24,7 @@ ApplicationWindow {
         if (console.page === "replay") return 4
         if (console.page === "motors") return 5
         if (console.page === "teach") return 6
+        if (console.page === "limits") return 7
         return 0
     }
 
@@ -184,6 +185,12 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         onClicked: console.setPage("motors")
                     }
+                    NavButton {
+                        label: "限位标定"
+                        selected: console.page === "limits"
+                        Layout.fillWidth: true
+                        onClicked: console.setPage("limits")
+                    }
                     Item { Layout.fillHeight: true }
                 }
             }
@@ -199,6 +206,7 @@ ApplicationWindow {
                 ReplayPage {}
                 MotorPage {}
                 TeachPage {}
+                LimitPage {}
             }
         }
 

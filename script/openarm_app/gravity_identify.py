@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 import subprocess
 import sys
@@ -18,8 +19,12 @@ def latest_two_sided_log(log_dir: Path = LOG_DIR) -> Path | None:
     for path in sorted(log_dir.glob("gravity_*.csv"), reverse=True):
         try:
             with path.open() as handle:
-                header = handle.readline().strip().split(",")
+                reader = csv.DictReader(handle)
+                header = reader.fieldnames or []
+                first = next(reader, None)
         except OSError:
+            continue
+        if first is None or ("plan_size" in header and first.get("plan_size") not in {"32", "34"}):
             continue
         if {"approach", "tau_g1", "ff_gain"}.issubset(header):
             return path
@@ -43,11 +48,13 @@ def summary(output: str) -> str:
 FRICTION_SCRIPT = ROOT / "scripts" / "identify_friction.py"
 
 
-def friction_collect_command(yaml_path: Path, *, gripper: bool = False) -> list[str]:
+def friction_collect_command(yaml_path: Path, *, gripper: bool = False, j5_only: bool = False) -> list[str]:
     """Move the arms or the grippers, then preview the fit without writing."""
     command = [sys.executable, "-u", str(FRICTION_SCRIPT), "--collect", "--dry-run", "--write", str(yaml_path)]
     if gripper:
         command.append("--gripper")
+    elif j5_only:
+        command.append("--j5-only")
     return command
 
 

@@ -6,6 +6,7 @@ import "../components"
 
 ScrollView {
     id: motorPage
+    property int selectedJoint: 1
     clip: true
     contentWidth: availableWidth
 
@@ -14,7 +15,7 @@ ScrollView {
         spacing: 12
 
         Text {
-            text: "查询双臂 EEPROM，不使能、不动臂。未读到的值显示为 —。"
+            text: "读取电机参数只查询双臂 EEPROM。未读到的值显示为 —。"
             color: Theme.muted
             font.pixelSize: 14
             wrapMode: Text.WordWrap
@@ -53,6 +54,102 @@ ScrollView {
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
+            }
+        }
+
+        Card {
+            title: "单关节位置调试"
+            Layout.fillWidth: true
+
+            RowLayout {
+                Layout.fillWidth: true
+                ComboBox {
+                    id: jogArm
+                    model: ["左臂", "右臂"]
+                    enabled: !console.jointJog.busy
+                    onActivated: jogSafety.checked = false
+                }
+                ActionButton {
+                    text: "开始关节调试"
+                    tone: "primary"
+                    enabled: console.canMaintain && jogSafety.checked
+                    onClicked: console.startJointJog(jogArm.currentIndex === 0 ? "left" : "right",
+                                                     jogSafety.checked, motorPage.selectedJoint)
+                }
+                ActionButton {
+                    text: "停止调试"
+                    enabled: console.jointJog.busy
+                    onClicked: {
+                        jogSafety.checked = false
+                        console.jointJog.stop()
+                    }
+                }
+                Item { Layout.fillWidth: true }
+            }
+            CheckBox {
+                id: jogSafety
+                text: "已核对 CAN 接口、清空运动范围，实体急停可用"
+                onToggled: if (!checked) console.jointJog.stop()
+            }
+            Connections {
+                target: console
+                function onPageChanged() {
+                    if (console.page !== "motors")
+                        jogSafety.checked = false
+                }
+            }
+            Text {
+                text: console.jointJog.message + "。仅使能 J" + motorPage.selectedJoint + "，请托住其余关节。"
+                color: Theme.muted
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Repeater {
+                objectName: "jointJogControls"
+                model: 7
+                RowLayout {
+                    id: jogRow
+                    required property int index
+                    property var angles: console.jointJog.rows[index] || null
+                    Layout.fillWidth: true
+
+                    RadioButton {
+                        text: "J" + (jogRow.index + 1)
+                        checked: motorPage.selectedJoint === jogRow.index + 1
+                        enabled: !console.jointJog.busy
+                        onClicked: {
+                            if (motorPage.selectedJoint !== jogRow.index + 1)
+                                jogSafety.checked = false
+                            motorPage.selectedJoint = jogRow.index + 1
+                        }
+                    }
+                    Slider {
+                        id: jointSlider
+                        Layout.fillWidth: true
+                        enabled: console.jointJog.ready && jogSafety.checked && !!jogRow.angles
+                        from: jogRow.angles ? jogRow.angles.lower : -1
+                        to: jogRow.angles ? jogRow.angles.upper : 1
+                        stepSize: 0.1
+                        onMoved: console.jointJog.setTarget(jogRow.index, value)
+                        Binding {
+                            target: jointSlider
+                            property: "value"
+                            value: jogRow.angles ? jogRow.angles.target : 0
+                            when: !jointSlider.pressed
+                            restoreMode: Binding.RestoreNone
+                        }
+                    }
+                    Text {
+                        text: "目标 " + (console.jointJog.ready && jogRow.angles ? jointSlider.value.toFixed(1) + "°" : "—")
+                        color: Theme.ink
+                        Layout.preferredWidth: 84
+                    }
+                    Text {
+                        text: "实测 " + (console.jointJog.ready && jogRow.angles ? jogRow.angles.actual.toFixed(1) + "°" : "—")
+                        color: Theme.muted
+                        Layout.preferredWidth: 84
+                    }
+                }
             }
         }
 

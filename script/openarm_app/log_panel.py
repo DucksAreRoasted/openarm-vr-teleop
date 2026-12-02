@@ -62,12 +62,8 @@ class LogEntry:
 
 
 def classify(text: str) -> str:
-<<<<<<< HEAD
     # Only a level marker. The startup banner says "fatal lock" and is not a fault.
     if re.search(r"\[FATAL\]|\bFATAL:", text, re.IGNORECASE):
-=======
-    if re.search(r"\bFATAL\b", text, re.IGNORECASE):
->>>>>>> origin/main
         level = "FATAL"
     else:
         warning = re.search(r"\bWARN(?:ING)?\b|警告", text, re.IGNORECASE)
@@ -210,7 +206,7 @@ class LogPanel(QWidget):
         self.level_button.setMenu(menu)
         tools.addWidget(self.level_button)
         self.source = QComboBox()
-        self.source.addItems(["全部来源", "控制器", "标定", "录制", "控制台"])
+        self.source.addItems(["全部来源", "控制器", "标定", "限位标定", "录制", "控制台"])
         self.source.currentTextChanged.connect(self.schedule_filter)
         tools.addWidget(self.source)
         self.filter = QLineEdit()

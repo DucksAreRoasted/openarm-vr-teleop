@@ -84,6 +84,8 @@ def current_validation_rms(data: dict, side: str, urdf: Path, yaml_path: Path,
 
 
 def identify_paired(data: dict, args: argparse.Namespace) -> None:
+    if "plan_size" in data and set(np.unique(data["plan_size"])) not in ({32}, {34}):
+        raise ValueError("快速微调日志不用于惯量辨识，请选择完整采集（34 姿态）")
     yaml_path = args.write
     params = load_params(yaml_path)
     gain = float(params["g_scale"])

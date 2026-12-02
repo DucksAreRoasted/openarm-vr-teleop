@@ -114,6 +114,7 @@ class ReplayDialog(QDialog):
         settings_box = QGroupBox("2 · 回放设置")
         options = QFormLayout(settings_box)
         self.mode = QComboBox(); self.mode.addItems(["仿真预览（按录制时间）", "真机回放"])
+        self.mode.setCurrentIndex(1)
         self.speed = QComboBox()
         for label, value in (("0.25 倍", .25), ("0.5 倍", .5), ("1 倍", 1.0)):
             self.speed.addItem(label, value)
@@ -124,6 +125,9 @@ class ReplayDialog(QDialog):
         options.addRow("运行环境", self.mode)
         options.addRow("播放速度", self.speed)
         options.addRow("录制来源", self.units)
+        self.event_preview = QPushButton("预览夹爪事件")
+        options.addRow(self.event_preview)
+        self.event_preview.clicked.connect(self._preview_events)
         repeats = QHBoxLayout()
         self.repeat = QSpinBox()
         self.repeat.setRange(0, 10000)
@@ -172,7 +176,7 @@ class ReplayDialog(QDialog):
         layout.addWidget(self.progress)
         self.progress_time = QLabel("0.0 / 0.0 秒")
         layout.addWidget(self.progress_time)
-        self.status = QLabel("请选择轨迹，先到达起手位置；到位后才能开始回放。默认仿真、1 倍原速。")
+        self.status = QLabel("请选择轨迹，先到达起手位置；到位后才能开始回放。默认真机，最高 1 倍录制速度。")
         self.status.setWordWrap(True); layout.addWidget(self.status)
         self.log_toggle = QCheckBox("显示运行日志")
         layout.addWidget(self.log_toggle)
@@ -189,7 +193,7 @@ class ReplayDialog(QDialog):
         self.folder.setToolTip("选择批次下的片段目录（例如 recordings/sessions/批次/01）。")
         self.file.setToolTip("选择按左 8、右 8 顺序保存的合并轨迹 CSV。")
         self.units.setToolTip("按录制来源选择夹爪单位；仿真和真机之间回放会转换夹爪行程。")
-        self.speed.setToolTip("仿真：录制时间相对现实时间的倍率。真机：播放速度上限，受安全限速影响时会自动放慢。")
+        self.speed.setToolTip("含同期反馈的 VR 真机录制按原时间和所选倍率回放。其他轨迹按位置优先同步减速。")
         self.close_button.setToolTip("关闭前先停止回放并释放双臂。")
         self._update_controls()
         fit_window(self, preferred_w=950, preferred_h=600, min_w=750, min_h=480)
@@ -207,7 +211,7 @@ class ReplayDialog(QDialog):
 
     def _update_controls(self, *_args) -> None:
         running = self._running()
-        for widget in (self.source, self.folder, self.file, self.mode, self.speed, self.units, self.safety):
+        for widget in (self.source, self.folder, self.file, self.mode, self.speed, self.units, self.event_preview, self.safety):
             widget.setEnabled(not running)
         available = not self._stopping and not self._closing and self._pending_action is None
         for widget in (self.repeat, self.forever):
@@ -244,12 +248,14 @@ class ReplayDialog(QDialog):
     def _source_changed(self, text: str) -> None:
         path = Path(text).expanduser()
         directory = path if path.is_dir() else path.parent
+        units = 0
         try:
             meta = json.loads((directory / "collection_mode.json").read_text(encoding="utf-8"))
             if meta.get("gripper_units") in ("meters", "radians"):
-                self.units.setCurrentIndex(1 if meta["gripper_units"] == "meters" else 0)
+                units = int(meta["gripper_units"] == "meters")
         except (OSError, ValueError, AttributeError):
             pass
+        self.units.setCurrentIndex(units)
 
     def _choose_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(None, "选择双臂轨迹", str(ROOT / "recordings/sessions"), "轨迹 (*.csv)")
@@ -334,6 +340,40 @@ class ReplayDialog(QDialog):
         self.process.start(sys.executable, command)
         self.status.setText("正在检查文件并编译回放控制器…")
         self._update_controls()
+
+    def _preview_events(self):
+        source = self.source.text().strip()
+        if not source or not Path(source).expanduser().exists():
+            QMessageBox.warning(self, "夹爪事件", "请先选择录制文件或片段目录。")
+            return
+        viewer = QDialog(self)
+        viewer.setWindowTitle("夹爪事件预览")
+        layout = QVBoxLayout(viewer)
+        result = QPlainTextEdit("正在读取录制…")
+        result.setReadOnly(True)
+        layout.addWidget(result)
+        viewer.resize(480, 360)
+        proc = QProcess(viewer)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        args = [str(ROOT / "script/replay_teaching.py"), str(Path(source).expanduser().resolve()),
+                "--sim", "--check"]
+        if self.units.currentIndex() == 1:
+            args.append("--source-meters")
+
+        def finished(code, _status):
+            lines = bytes(proc.readAllStandardOutput()).decode(errors="replace").splitlines()
+            events = [line.removeprefix("[gripper-event] ") for line in lines
+                      if line.startswith("[gripper-event] ")]
+            result.setPlainText("\n".join(events if code == 0 else lines[-6:]))
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda _: result.setPlainText(proc.errorString()))
+        proc.start(sys.executable, args)
+        viewer.exec()
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.terminate()
+            proc.waitForFinished(1000)
+        viewer.deleteLater()
 
     def _append_log(self, line: str) -> None:
         self.log.appendPlainText(line)
@@ -468,7 +508,8 @@ class ReplayDialog(QDialog):
             if "[replay][ERROR]" in self._buffer: self._error_text = self._buffer
             self._buffer = ""
         self._append_log(f"[replay-ui] EXIT code={code} status={_status}")
-        self.status.setText("已停止并释放" if self._stopping else self._error_text or f"回放进程已退出（{code}）")
+        message = self._error_text or f"回放进程已退出（{code}）"
+        self.status.setText("已停止并释放" if self._stopping else message)
         self._playing = False
         self._ready = False
         self._pending_action = None
@@ -534,6 +575,10 @@ class ReplayBridge(QObject):
     @Property(int, notify=changed)
     def unitsIndex(self) -> int:
         return self.dialog.units.currentIndex()
+
+    @Slot()
+    def previewGripEvents(self):
+        self.dialog._preview_events()
 
     @Property(int, notify=changed)
     def repeatCount(self) -> int:

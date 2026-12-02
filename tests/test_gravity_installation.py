@@ -81,7 +81,7 @@ class InertialIdentificationConsoleTests(unittest.TestCase):
     def test_latest_two_sided_log_skips_one_sided_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             log_dir = Path(directory)
-            (log_dir / "gravity_20260101_000000.csv").write_text("t,approach,tau_g1,ff_gain\n")
+            (log_dir / "gravity_20260101_000000.csv").write_text("t,approach,tau_g1,ff_gain\n0,1,0,1\n0.1,-1,0,1\n")
             (log_dir / "gravity_20260102_000000.csv").write_text("t,tau_g1,ff_gain\n")
             self.assertEqual(latest_two_sided_log(log_dir).name, "gravity_20260101_000000.csv")
             self.assertIsNone(latest_two_sided_log(log_dir / "missing"))
@@ -147,7 +147,7 @@ class InertialIdentificationConsoleTests(unittest.TestCase):
                     warning.assert_not_called()
                     self.assertIn(str(path), question.call_args.args[2])
                     self.assertNotIn("模板 inf.backup）", question.call_args.args[2])
-                    self.assertEqual(thread.call_args.kwargs["args"][-1], path)
+                    self.assertEqual(thread.call_args.kwargs["args"][-2:], (path, "quick"))
                 finally:
                     window._configuration_busy = False
                     window.close()

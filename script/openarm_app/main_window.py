@@ -40,10 +40,16 @@ from .gravity_identify import (
     run_identification,
     summary as identify_summary,
 )
+from .gravity_accessory import (
+    AccessorySetup, prepare_accessory_refinement, save_accessory_settings, stage_accessory_config,
+)
+from .gravity_knobs import load_params
 from .gravity_urdf_seed import install_urdf_gravity_seed
 from .log_panel import LogPanel
 from .motor_table import MotorTable, load_motor_rows
 from .joint_angles import JointAngles
+from .joint_jog import JointJog
+from .limit_station import LimitStation
 from .replay_dialog import ReplayBridge, ReplayDialog
 from .services import (
     HTTP_PORT,
@@ -92,7 +98,7 @@ _RECORD_LABELS = {
     "idle": "未就绪",
 }
 _CAMERA_KEYS = ("head", "wrist_left", "wrist_right")
-_PAGES = ("teleop", "capture", "gravity", "data", "replay", "motors", "teach")
+_PAGES = ("teleop", "capture", "gravity", "data", "replay", "motors", "teach", "limits")
 
 
 class WorkerBridge(QObject):
@@ -100,6 +106,8 @@ class WorkerBridge(QObject):
     finished_fail = Signal(str)
     calib_done = Signal(bool, str)
     calib_log = Signal(str)
+    accessory_done = Signal(str, bool, object, str, str)
+    accessory_preview_done = Signal(str, object, object, str)
     identify_done = Signal(bool, bool, str)
     friction_done = Signal(bool, bool, str)
     motor_done = Signal(bool, str)
@@ -226,6 +234,7 @@ class ConsoleController(QObject):
     logDetachedChanged = Signal()
     closeRequested = Signal()
     motorInfoChanged = Signal()
+    accessoryChanged = Signal()
     impedanceChanged = Signal()
 
     def __init__(self) -> None:
@@ -267,9 +276,12 @@ class ConsoleController(QObject):
         self._moveit_real = False
         self._impedance_busy = False
         self._calib_proc: subprocess.Popen[str] | None = None
+        self._accessory_cancel: threading.Event | None = None
+        self._accessory_samples: dict[tuple[str, bool], tuple[AccessorySetup, Path]] = {}
         from .log_panel import IncrementalLogReader
         self._log_reader = IncrementalLogReader()
         self._identify_log: Path | None = None
+        self._drag_friction = "unavailable"
         self._friction_log: Path | None = None
         self._log_ready_tail = ""
 
@@ -278,6 +290,8 @@ class ConsoleController(QObject):
         self.bridge.finished_fail.connect(self._fail)
         self.bridge.calib_done.connect(self._auto_calib_done)
         self.bridge.calib_log.connect(self._calib_log_line)
+        self.bridge.accessory_done.connect(self._accessory_done)
+        self.bridge.accessory_preview_done.connect(self._accessory_preview_done)
         self.bridge.identify_done.connect(self._identify_done)
         self.bridge.friction_done.connect(self._friction_done)
         self.bridge.motor_done.connect(self._read_motor_params_done)
@@ -345,6 +359,15 @@ class ConsoleController(QObject):
         self._replay_bridge.changed.connect(self._emit_ui)
         self._joint_angles = JointAngles(self)
         self._motors = MotorTable(self)
+        self._joint_jog = JointJog(self)
+        self._joint_jog.busyChanged.connect(self.uiChanged)
+        self._joint_jog.log.connect(lambda line: self._append_log(line + "\n", "关节调试"))
+        self._limits = LimitStation(self)
+        self._limits.log.connect(lambda line: self._append_log(line + "\n", "限位标定"))
+        self._limits.busyChanged.connect(self.uiChanged)
+        self._limits.busyChanged.connect(self._finish_joint_jog_close)
+        self._close_after_jog = False
+        self._joint_jog.busyChanged.connect(self._finish_joint_jog_close)
         self._motor_message = "尚未读取。查询 EEPROM，不使能、不动臂。"
         self._motor_report = ""
         self._refresh_usb()
@@ -535,7 +558,7 @@ class ConsoleController(QObject):
 
     @Property(bool, notify=uiChanged)
     def canStop(self) -> bool:
-        return self._can_press_stop()
+        return self._limits.busy or self._can_press_stop()
 
     @Property(bool, notify=uiChanged)
     def canRecordStart(self) -> bool:
@@ -560,6 +583,69 @@ class ConsoleController(QObject):
     @Property(bool, notify=uiChanged)
     def canMaintain(self) -> bool:
         return self._can_press_maintenance()
+
+    @Property(QObject, constant=True)
+    def jointJog(self):
+        return self._joint_jog
+
+    @Slot(str, bool, int)
+    def startJointJog(self, side: str, confirmed: bool, joint: int) -> None:
+        if (self._page != "motors" or self._arm_held() or not confirmed
+                or side not in ("left", "right") or not 1 <= joint <= 7):
+            return
+        left, right = self._left_can.strip(), self._right_can.strip()
+        if not (left if side == "left" else right):
+            QMessageBox.warning(None, "关节位置调试", "请填写所选手臂的 CAN 接口。")
+            return
+        self._joint_jog.start(side, left, right, joint)
+
+    def _finish_joint_jog_close(self) -> None:
+        if self._close_after_jog and not (self._joint_jog.busy or self._limits.busy):
+            self._close_after_jog = False
+            self.closeRequested.emit()
+
+    @Property(QObject, constant=True)
+    def limitStation(self):
+        return self._limits
+
+    @Slot(str)
+    def startLimits(self, action):
+        if self._page == "limits" and not self._arm_held():
+            self._limits.start(action, self._left_can.strip(), self._right_can.strip(), self._prepare_limit_can)
+
+    def _prepare_limit_can(self, left, right):
+        down = []
+        for iface in (left, right):
+            if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", iface):
+                raise ValueError(f"无效 CAN 接口名称：{iface}")
+            flags = Path("/sys/class/net") / iface / "flags"
+            if not flags.is_file():
+                raise ValueError(f"找不到 CAN 接口 {iface}")
+            if (int(flags.read_text().strip(), 16) & 1) == 0:
+                down.append(iface)
+        if down:
+            password = self._ask_sudo()
+            if password is None:
+                raise ValueError("CAN 接口未启动，已取消配置")
+            configure_can(down[0], down[-1], self._bitrate.strip(), self._dbitrate.strip(), password)
+
+    @Property("QVariantMap", notify=accessoryChanged)
+    def accessoryState(self) -> dict:
+        try:
+            params = load_params(resolve_gravity_yaml())
+        except (OSError, ValueError):
+            params = {}
+        return {
+            "active": self._accessory_cancel is not None,
+            **{
+                side: {
+                    "present": bool(params.get(f"{side}_wrist_camera_present", True)),
+                    "off": (side, False) in self._accessory_samples,
+                    "on": (side, True) in self._accessory_samples,
+                }
+                for side in ("left", "right")
+            },
+        }
 
     @Property(bool, notify=logExpandedChanged)
     def logExpanded(self) -> bool:
@@ -717,7 +803,8 @@ class ConsoleController(QObject):
         return bridge.dialog._running() or bridge.dialog._stopping
 
     def _arm_held(self) -> bool:
-        return self._running() or self._configuration_busy or self._replay_active()
+        return (self._running() or self._configuration_busy or self._replay_active()
+                or self._joint_jog.busy or self._limits.busy)
 
     def _can_press_start(self) -> bool:
         return not self._arm_held()
@@ -825,6 +912,8 @@ class ConsoleController(QObject):
         self.log_panel.save_settings()
 
     def close(self) -> bool:
+        self._limits.stop()
+        self._joint_jog.stop()
         self._poll_timer.stop()
         self._save_settings()
         if self._capture_socket is not None:
@@ -843,6 +932,10 @@ class ConsoleController(QObject):
     def setPage(self, page: str) -> None:
         if page not in _PAGES or page == self._page:
             return
+        if self._page == "limits":
+            self._limits.stop()
+        if self._page == "motors":
+            self._joint_jog.stop()
         self._page = page
         self._settings.setValue("page", page)
         self.pageChanged.emit()
@@ -888,6 +981,21 @@ class ConsoleController(QObject):
         self._set_status("正在前往起手姿势…")
         self._set_record_hint("正在沿起手轨迹移动。到达后保持左右镜像，点开始录制后才松开，然后可以拖动。")
 
+    @Property(str, notify=uiChanged)
+    def dragFrictionState(self) -> str:
+        if self._mode() == "zerog" and self._running():
+            return self._drag_friction
+        return "unavailable"
+
+    @Slot(bool)
+    def setDragFriction(self, enabled: bool) -> None:
+        if self.dragFrictionState == "unavailable":
+            return
+        try:
+            send_record("friction,on" if enabled else "friction,off")
+        except OSError as error:
+            QMessageBox.warning(None, "摩擦补偿", f"发送失败：{error}")
+
     @Slot()
     def startDragTeach(self) -> None:
         if self._running() and self._mode() != "zerog":
@@ -900,7 +1008,10 @@ class ConsoleController(QObject):
 
     @Slot()
     def stop(self) -> None:
-        self._stop()
+        if self._limits.busy:
+            self._limits.stop()
+        else:
+            self._stop()
 
     @Slot(str)
     def record(self, kind: str) -> None:
@@ -915,16 +1026,18 @@ class ConsoleController(QObject):
         self._seed_gravity_from_urdf()
 
     @Slot()
-    def autoCalib(self) -> None:
-        self._auto_calib_gravity()
+    @Slot(str)
+    def autoCalib(self, profile: str = "quick") -> None:
+        self._auto_calib_gravity(profile)
 
     @Slot()
     def identifyGravity(self) -> None:
         self._identify_gravity()
 
     @Slot()
-    def identifyFriction(self) -> None:
-        self._identify_friction()
+    @Slot(bool)
+    def identifyFriction(self, j5_only: bool = False) -> None:
+        self._identify_friction(j5_only=j5_only)
 
     @Slot()
     def readMotors(self) -> None:
@@ -1033,6 +1146,14 @@ class ConsoleController(QObject):
 
     @Slot(result=bool)
     def prepareClose(self) -> bool:
+        if self._joint_jog.busy or self._limits.busy:
+            self._close_after_jog = True
+            self._limits.stop()
+            self._joint_jog.stop()
+            return False
+        if self._accessory_cancel is not None:
+            self.stopAccessoryCapture()
+            return False
         if self._running():
             if (
                 QMessageBox.question(None, "退出", "遥操作还在运行。停止并退出？")
@@ -1291,6 +1412,7 @@ class ConsoleController(QObject):
         environment.setdefault("OPENARM_ROOT", str(ROOT))
         environment.setdefault("OPENARM_GRAVITY_YAML", str(ROOT / "config" / "gravity_comp.yaml"))
         self._log_reader_reset()
+        self._drag_friction = "unavailable"
         self._log_ready_tail = ""
         self.log_handle = self.log_path.open("wb", buffering=0)
         if mode == "moveit":
@@ -1451,8 +1573,26 @@ class ConsoleController(QObject):
         if generation != self._log_reader.generation:
             self._log_ready_tail = ""
             self.log_panel.partials.pop("控制器", None)
+        old_tail_length = len(self._log_ready_tail)
         ready_text = self._log_ready_tail + text
         self._log_ready_tail = ready_text[-4096:]
+        if text and self._mode() == "zerog":
+            for match in re.finditer(r"\[drag-teach\] ([^\r\n]+)\r?\n", ready_text):
+                if match.end() <= old_tail_length:
+                    continue
+                event = match.group(1)
+                if event.startswith(("前往起手姿势 ", "轨迹已结束", "等待起手姿势到位")):
+                    self._set_status(event if not event.startswith("前往起手姿势 ") else "正在前往起手姿势…", "busy")
+                elif event.startswith("已到达起手姿势"):
+                    self._set_status("已到达起手姿势", "running")
+                    self._set_record_hint(event)
+                elif event.startswith(("无法前往起手姿势", "已停止前往起手姿势", "已松开起手姿势")):
+                    self._set_status(event)
+                    self._set_record_hint(event)
+            states = re.findall(r"\[zero-g\] drag_friction=(on|off|rising|falling|unavailable)\r?\n", ready_text)
+            if states and states[-1] != self._drag_friction:
+                self._drag_friction = states[-1]
+                self.uiChanged.emit()
         if self._mode() in ("sim", "real") and not self._quest_ready and self._running():
             if _QUEST_RUNNING_RE.search(ready_text):
                 self._quest_ready = True
@@ -1486,7 +1626,7 @@ class ConsoleController(QObject):
             QMessageBox.warning(
                 None,
                 title,
-                "没有找到两侧接近的标定日志。\n请先运行一次「自动微调」采集数据，再做惯量标定。",
+                "没有找到完整采集的双向日志。\n请在「自动微调」选择「完整采集 · 34 姿态」，再做惯量标定。",
             )
             return
         self._identify_log = log_path
@@ -1535,7 +1675,7 @@ class ConsoleController(QObject):
             f"{identify_summary(output)}\n\n"
             "写入后将用辨识的连杆质量/质心替换当前修正参数（远端增益、倍率、偏置归一），"
             "直接覆盖当前配置，下次启动生效。\n"
-            "若出现「已夹限」，建议先检查夹爪/相机安装状态再决定。\n是否写入？",
+            "质量倍率和质心偏移不再夹限，请结合留出误差确认辨识结果。\n是否写入？",
         ) == QMessageBox.StandardButton.Yes:
             self._start_identification(self._identify_log, write=True)
 
@@ -1560,7 +1700,7 @@ class ConsoleController(QObject):
             "质量/质心、逐关节倍率和偏置将恢复为模型基准；前馈增益设为 0.95。\n"
             "夹爪/相机安装状态、负载及摩擦参数会保留；当前调好的参数将被直接覆盖。\n"
             "此操作只写配置，不会驱动机械臂；下次启动生效。\n"
-            "下一步：运行「自动微调」采数，再做「惯量标定」。\n\n"
+            "下一步：在「自动微调」选择 34 姿态完整采集，再做「惯量标定」。\n\n"
             f"URDF：{urdf_path}\n配置：{yaml_path}",
         ) != QMessageBox.StandardButton.Yes:
             return
@@ -1575,10 +1715,12 @@ class ConsoleController(QObject):
         QMessageBox.information(
             None,
             title,
-            "已写入 URDF 初值，下次启动生效。\n下一步：运行「自动微调」采数，再做「惯量标定」。",
+            "已写入 URDF 初值，下次启动生效。\n下一步：在「自动微调」选择 34 姿态完整采集，再做「惯量标定」。",
         )
 
-    def _auto_calib_gravity(self) -> None:
+    def _auto_calib_gravity(self, profile: str = "quick") -> None:
+        if profile not in ("quick", "full"):
+            return
         title = "自动微调"
         if self._arm_held():
             QMessageBox.warning(None, title, "请先停止当前模式，标定需要独占 CAN。")
@@ -1607,13 +1749,13 @@ class ConsoleController(QObject):
             QMessageBox.question(
                 None,
                 title,
-                "在当前配置上自动微调（时长随停稳情况变化，机械臂会运动）：\n"
+                f"{'快速微调：18 姿态' if profile == 'quick' else '完整采集：34 姿态'}（时长随停稳情况变化，机械臂会运动）：\n"
                 "1. 腕→肘→肩各姿态分别从 +δ、−δ 两侧接近，停稳后低刚度软持采数（移动时不记录）\n"
                 "   包含肩部垂直附近 4 个姿态；双臂位置/保持力矩稳定时缩短等待和采数\n"
                 "2. 软持结束先原地变硬，再平滑移到下一起点，不会猛拉回位\n"
                 "3. 按零重力同一 KDL 模型小幅调整关节倍率/偏置；质量/质心、负载和摩擦不变\n"
                 "4. 用未参与拟合的姿态验证，改善才直接写回当前配置\n"
-                "采数日志可随后用于「惯量标定」。\n\n"
+                "日常微调用快速方案；准备惯量标定请选择完整采集。\n\n"
                 f"目标：{yaml_path}\n\n"
                 "工作区清空，手勿碰臂。继续？",
             )
@@ -1629,7 +1771,7 @@ class ConsoleController(QObject):
         self._append_log("\n--- 自动微调开始 ---\n", "标定")
         threading.Thread(
             target=self._auto_calib_worker,
-            args=(left, right, bitrate, dbitrate, password, yaml_path),
+            args=(left, right, bitrate, dbitrate, password, yaml_path, profile),
             daemon=True,
         ).start()
 
@@ -1641,6 +1783,7 @@ class ConsoleController(QObject):
         dbitrate: str,
         password: str | None,
         yaml_path: Path,
+        profile: str = "quick",
     ) -> None:
         script = ROOT / "scripts" / "calibrate_gravity.py"
         chunks: list[str] = []
@@ -1653,7 +1796,7 @@ class ConsoleController(QObject):
             env["OPENARM_GRAVITY_YAML"] = str(yaml_path)
             env["PYTHONUNBUFFERED"] = "1"
             self._calib_proc = subprocess.Popen(
-                [sys.executable, "-u", str(script), "--trajectory", "waypoints", "--write", str(yaml_path)],
+                [sys.executable, "-u", str(script), "--trajectory", "waypoints", "--profile", profile, "--write", str(yaml_path)],
                 cwd=ROOT,
                 env=env,
                 stdout=subprocess.PIPE,
@@ -1698,11 +1841,218 @@ class ConsoleController(QObject):
             None,
             title,
             "已完成关节倍率/偏置微调与独立姿态验证；未改善的关节保留原值。\n"
-            "从 URDF 初值开始时：下一步点「惯量标定」，用本次日志辨识质量/质心。\n"
+            "从 URDF 初值开始时：请用完整采集日志做「惯量标定」。\n"
             "已做过惯量标定时：启动「零重力」检查手感。",
         )
 
-    def _identify_friction(self, gripper: bool = False) -> None:
+    def _accessory_setup(self, side: str) -> AccessorySetup:
+        config = resolve_gravity_yaml().resolve()
+        urdf = Path(os.environ.get("OPENARM_URDF") or ROOT / "assets/v1.urdf")
+        if not urdf.is_absolute():
+            urdf = ROOT / urdf
+        can = (self._left_can if side == "left" else self._right_can).strip()
+        bitrate, dbitrate = self._bitrate.strip(), self._dbitrate.strip()
+        if not can or not bitrate.isdigit() or not dbitrate.isdigit():
+            raise ValueError("请检查选中手臂的 CAN 口和波特率")
+        return AccessorySetup.read(config, urdf, side, can, bitrate, dbitrate)
+
+    @Slot(str, bool)
+    def setAccessoryPresent(self, side: str, present: bool) -> None:
+        if side not in ("left", "right") or self._arm_held():
+            return
+        try:
+            path = resolve_gravity_yaml().resolve()
+            save_accessory_settings(path, path.read_bytes(), {f"{side}_wrist_camera_present": present})
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(None, "相机安装状态", str(error))
+        else:
+            self._set_status("相机安装状态已保存，下次启动生效")
+        self.accessoryChanged.emit()
+
+    @Slot(str, bool)
+    def captureAccessory(self, side: str, mounted: bool) -> None:
+        if side not in ("left", "right") or self._arm_held():
+            return
+        title = "末端附件辨识"
+        if not self._safety:
+            QMessageBox.warning(None, title, "采集前请勾选安全确认。")
+            return
+        try:
+            setup = self._accessory_setup(side)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(None, title, str(error))
+            return
+        arm = "左臂" if side == "left" else "右臂"
+        condition = "装上相机及要辨识的支架" if mounted else "拆下相机及要辨识的支架"
+        if QMessageBox.question(
+            None, title, f"确认{arm}已{condition}。仅{arm}执行 18 个双向采样姿态。\n"
+            "两轮采样保持夹爪开度、负载和其余附件一致，清空运动范围。继续？",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        password = self._ask_sudo()
+        if password is None:
+            return
+        cancel = threading.Event()
+        self._accessory_cancel = cancel
+        self._configuration_busy = True
+        self._emit_ui()
+        self.accessoryChanged.emit()
+        self._set_status(f"正在采集{arm}末端附件数据")
+        threading.Thread(target=self._accessory_worker,
+                         args=(side, mounted, setup, password, cancel), daemon=True).start()
+
+    @Slot()
+    def stopAccessoryCapture(self) -> None:
+        if self._accessory_cancel is None:
+            return
+        self._accessory_cancel.set()
+        proc = self._calib_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        self._set_status("正在停止附件采样…")
+
+    def _accessory_worker(self, side, mounted, setup, password, cancel) -> None:
+        output, path = "", ""
+        try:
+            setup.check_current()
+            configure_can(setup.can, setup.can, setup.bitrate, setup.dbitrate, password)
+            if cancel.is_set():
+                raise RuntimeError("采集已停止")
+            with tempfile.TemporaryDirectory(prefix="openarm-accessory-") as folder:
+                staged = Path(folder) / "gravity.yaml"
+                stage_accessory_config(staged, setup, side)
+                env = os.environ.copy()
+                env["OPENARM_CALIB_PROFILE"] = "quick"
+                env["OPENARM_CALIB_TRAJECTORY"] = "waypoints"
+                env["OPENARM_CALIB_APPROACH"] = "both"
+                env["OPENARM_CALIB_ACCESSORY_SIDE"] = side
+                env["OPENARM_GRAVITY_YAML"] = str(staged)
+                env["OPENARM_URDF"] = str(setup.urdf)
+                env[f"OPENARM_{side.upper()}_FOLLOWER_CAN"] = setup.can
+                condition = "mounted" if mounted else "bare"
+                env["OPENARM_ZERO_G_LOG_DIR"] = str(
+                    ROOT / "recordings" / "gravity" / "accessories" / side / condition
+                )
+                with subprocess.Popen(
+                    ["bash", str(ROOT / "scripts" / "run_gravity_calib.sh")],
+                    cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, start_new_session=True,
+                ) as proc:
+                    self._calib_proc = proc
+                    if cancel.is_set():
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    chunks = []
+                    for line in proc.stdout:
+                        chunks.append(line)
+                        self.bridge.calib_log.emit(line)
+                    code = proc.wait()
+                    output = "".join(chunks)
+                if cancel.is_set() or code:
+                    raise RuntimeError("采集已停止" if cancel.is_set() else f"采集退出码 {code}")
+                completed = re.findall(r"完成，采数用时 .*?LOG_PATH=(.+)$", output, re.MULTILINE)
+                if not completed or not Path(completed[-1]).is_file():
+                    raise ValueError("未找到完整附件采样日志")
+                setup.check_current()
+                path = completed[-1]
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            output += f"\n{error}"
+        finally:
+            self._calib_proc = None
+            self.bridge.accessory_done.emit(side, mounted, setup, path, output)
+
+    def _accessory_done(self, side, mounted, setup, path, output) -> None:
+        self._accessory_cancel = None
+        self._configuration_busy = False
+        self._emit_ui()
+        self.log_panel.enqueue("", "标定", final=True)
+        self.log_panel.flush()
+        if path:
+            self._accessory_samples[side, mounted] = (setup, Path(path))
+            self._set_status("末端附件采样已保存")
+        else:
+            self._set_status("末端附件采样未完成")
+            QMessageBox.warning(None, "末端附件辨识", output[-2500:].strip())
+        self.accessoryChanged.emit()
+
+    @Slot(str)
+    def previewAccessory(self, side: str) -> None:
+        if side not in ("left", "right") or self._arm_held():
+            return
+        title = "附件辨识与自动微调"
+        try:
+            bare_setup, bare_log = self._accessory_samples[side, False]
+            mounted_setup, mounted_log = self._accessory_samples[side, True]
+            current = self._accessory_setup(side)
+            if bare_setup != mounted_setup or bare_setup != current:
+                raise ValueError("两次采样的配置、URDF 或 CAN 设置不同，请重新采集")
+        except KeyError:
+            QMessageBox.warning(None, title, "请先采集同一侧装、拆相机的两组数据。")
+            return
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(None, title, str(error))
+            return
+        self._configuration_busy = True
+        self._emit_ui()
+        self._set_status("正在拟合附件参数和关节倍率、偏置…")
+        threading.Thread(target=self._accessory_preview_worker,
+                         args=(side, current, bare_log, mounted_log), daemon=True).start()
+
+    def _accessory_preview_worker(self, side, setup, bare_log, mounted_log) -> None:
+        try:
+            camera, updates, report = prepare_accessory_refinement(setup, bare_log, mounted_log, side)
+        except (OSError, KeyError, ValueError, RuntimeError, SystemExit, subprocess.SubprocessError) as error:
+            self.bridge.accessory_preview_done.emit(side, setup, None, str(error))
+        else:
+            self.bridge.accessory_preview_done.emit(side, setup, (camera, updates, report), "")
+
+    def _accessory_preview_done(self, side, setup, candidate, error) -> None:
+        title = "附件辨识与自动微调"
+        try:
+            if candidate is None:
+                self._set_status("附件辨识或自动微调未通过")
+                QMessageBox.warning(None, title, error)
+                return
+            camera, updates, report = candidate
+            arm = "左臂" if side == "left" else "右臂"
+            com = ", ".join(f"{value * 1000:.1f}" for value in camera.com)
+            lines = [
+                f"{arm}相机总成，质量 {camera.mass * 1000:.1f} g",
+                f"质心 [{com}] mm（第 7 连杆坐标系）",
+                f"附件配对 {camera.pairs} 个姿态，留出 {camera.held_out} 个",
+                f"附件留出力矩 RMS {camera.before:.3f} → {camera.after:.3f} N·m",
+                "",
+                "装相机模型的关节微调验证 RMS（N·m）",
+            ]
+            for row in report:
+                before = row["validation_before"]
+                after = row["validation_candidate"] if row["accepted"] else before
+                action = "更新" if row["accepted"] else "保留"
+                lines.append(f"J{row['joint']}  {before:.3f} → {after:.3f}  {action}")
+            preview = "\n".join(lines)
+            if QMessageBox.question(
+                None, title, preview + "\n\n写入该侧相机参数和通过验证的关节参数，并设为已装相机？",
+            ) != QMessageBox.StandardButton.Yes:
+                self._set_status("已取消写入")
+                return
+            setup.check_current()
+            save_accessory_settings(setup.config, setup.original, updates)
+            self._append_log(preview + "\n", "标定")
+            self._set_status(f"{arm}附件与微调结果已写入，下次启动生效")
+            self.accessoryChanged.emit()
+        except (OSError, ValueError) as exc:
+            self._set_status("附件与微调结果写入失败")
+            QMessageBox.warning(None, title, str(exc))
+        finally:
+            self._configuration_busy = False
+            self._emit_ui()
+
+    def _identify_friction(self, gripper: bool = False, j5_only: bool = False) -> None:
         title = "夹爪摩擦辨识" if gripper else "摩擦辨识"
         if self._arm_held():
             QMessageBox.warning(None, title, "请先停止当前模式，摩擦辨识需要独占 CAN。")
@@ -1739,11 +2089,12 @@ class ConsoleController(QObject):
                 "手勿碰夹爪。继续？"
             )
         else:
+            scope = "两侧 J5" if j5_only else "两臂 J1–J7"
             prompt = (
-                "双臂会逐个关节来回转动，大约 8–10 分钟：\n"
-                "1. J1→J7 依次以 0.05、0.15、0.30 rad/s 正反向各走一遍，其余关节按住\n"
+                f"{scope} 先进入采样姿态，再按三个速度档完成三轮往返。\n"
+                "1. 各档速度为 0.05、0.15、0.30 rad/s，扫描时其余关节保持姿态\n"
                 "2. 位置硬跟踪，只加重力前馈；跟踪误差超过 0.15 rad 立即停止\n"
-                "3. 同一位置正反向力矩相减消去重力，拟合库仑 Fc 与黏性 Fv\n"
+                "3. 按完整往返轮验证 Fc 与 Fv，交叉检查指令和反馈力矩，Fv 证据不足则保留原值\n"
                 "4. 先预览，确认后才写入；写入值按拟合结果打 85 折，换向陡度写成 8\n"
                 "   拟合超过上限的关节保留原值，避免零速来回推\n"
                 "只改 left/right_friction_fc、friction_fv 和通过关节的 friction_k。\n\n"
@@ -1761,7 +2112,7 @@ class ConsoleController(QObject):
         self._append_log(f"\n--- {title}开始 ---\n", "标定")
         threading.Thread(
             target=self._friction_worker,
-            args=(left, right, bitrate, dbitrate, password, yaml_path, gripper),
+            args=(left, right, bitrate, dbitrate, password, yaml_path, gripper, j5_only),
             daemon=True,
         ).start()
 
@@ -1774,6 +2125,7 @@ class ConsoleController(QObject):
         password: str | None,
         yaml_path: Path,
         gripper: bool = False,
+        j5_only: bool = False,
     ) -> None:
         chunks: list[str] = []
         try:
@@ -1785,7 +2137,7 @@ class ConsoleController(QObject):
             env["OPENARM_GRAVITY_YAML"] = str(yaml_path)
             env["PYTHONUNBUFFERED"] = "1"
             self._calib_proc = subprocess.Popen(
-                friction_collect_command(yaml_path, gripper=gripper),
+                friction_collect_command(yaml_path, gripper=gripper, j5_only=j5_only),
                 cwd=ROOT,
                 env=env,
                 stdout=subprocess.PIPE,

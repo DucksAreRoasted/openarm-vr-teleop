@@ -769,7 +769,7 @@ bool Control::unilateral_step() {
         double gripper_kp_scale = 1.0;
         if (!joint_hand_states_ref.empty() && !joint_gripper_states.empty()) {
             const auto config = make_gripper_hold_config(arm_type_);
-            if (!config.enabled) {
+            if (external_gripper_hold_ || !config.enabled) {
                 gripper_contact_hold_active_ = false;
                 gripper_slip_boost_active_ = false;
                 gripper_contact_timer_ = 0.0;

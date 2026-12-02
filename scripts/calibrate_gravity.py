@@ -128,6 +128,8 @@ def calibrate_runtime(args, env: dict) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("quick", "full"), default="quick",
+                        help="quick: 18 姿态日常微调；full: 34 姿态完整采集")
     parser.add_argument("--trajectory", choices=("waypoints", "fourier"), default="waypoints",
                         help="分阶段航点软持。fourier 会因回归条件数更差而退回航点")
     parser.add_argument("--seed", action="store_true", help="兼容旧命令；默认精修不重置，只有 --identify/--affine 才初始化")
@@ -174,6 +176,7 @@ def main() -> int:
         return 2
 
     env = os.environ.copy()
+    env["OPENARM_CALIB_PROFILE"] = "full" if args.identify or args.affine else args.profile
     env["OPENARM_CALIB_TRAJECTORY"] = args.trajectory
     env["OPENARM_ROOT"] = str(ROOT)
     env["OPENARM_GRAVITY_YAML"] = str(args.write)

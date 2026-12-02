@@ -1,5 +1,6 @@
 """Friction-cancelled inertial identification on synthetic two-sided holds."""
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from lib.gravity_yaml_io import load_params, write_params
 from lib.paired_gravity_id import (cad_theta, distal_masses, identify_side, regressors,
-                                   runtime_theta, PairedPoses)
+                                   runtime_theta, theta_to_runtime, PairedPoses)
 from lib.pinocchio_gravity_id import KP_HOLD, analytical_static_regressor
 from lib.urdf_arm_gravity import load_arm_model
 
@@ -84,6 +85,52 @@ class PairedIdentificationTests(unittest.TestCase):
             self.assertLess(np.max(fitted[:4]), 0.35 * np.max(cad[:4]), side)
             self.assertLess(np.max(result.validation_rms), 0.05, side)
             self.assertEqual(result.clipped, [])
+
+    def test_parameters_beyond_old_limits_round_trip(self):
+        arm = load_arm_model(str(URDF), 'left')
+        scales = np.array([0.1, 4.0, 1, 1, 1, 1, 3.5])
+        deltas = np.zeros((7, 3))
+        deltas[6] = [0.12, -0.15, 0.2]
+        theta = runtime_theta(arm, scales, deltas)
+        actual_scales, actual_deltas, clipped = theta_to_runtime(theta, arm)
+        np.testing.assert_allclose(actual_scales, scales)
+        np.testing.assert_allclose(actual_deltas, deltas, atol=1e-15)
+        self.assertEqual(clipped, [])
+
+    @unittest.skipUnless((ROOT / 'build/openarm_gravity_model').exists(), 'build gravity evaluator first')
+    def test_runtime_gravity_preserves_unclipped_parameters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'gravity.yaml'
+            scales = np.array([0.1, 4.0, 1, 1, 1, 1, 3.5])
+            deltas = np.zeros((7, 3))
+            deltas[6] = [0.12, -0.15, 0.2]
+            updates = {'urdf_gravity_scale': 1.0}
+            q = np.array([0.2, 0.5, 0.1, 0.6, 0.1, 0.4, 0.2])
+            expected = []
+            for side in ('left', 'right'):
+                updates.update({side + '_link_mass_scale': scales.tolist(),
+                                side + '_link_com_delta': deltas.flatten().tolist(),
+                                side + '_gripper_present': False,
+                                side + '_wrist_camera_present': False})
+                arm = load_arm_model(str(URDF), side)
+                expected.append(analytical_static_regressor(arm, q)[:, :28]
+                                @ runtime_theta(arm, scales, deltas))
+            write_params(path, updates)
+            rows = ''.join(side + ',' + ','.join(map(str, q)) + '\n'
+                           for side in ('left', 'right'))
+            result = subprocess.run([str(ROOT / 'build/openarm_gravity_model'), str(URDF), str(path)],
+                                    input=rows, text=True, capture_output=True, check=True)
+            actual = np.array([[float(x) for x in line.split(',')]
+                               for line in result.stdout.splitlines()])
+            np.testing.assert_allclose(actual, expected, atol=1e-8)
+
+    def test_invalid_fitted_parameters_are_rejected(self):
+        arm = load_arm_model(str(URDF), 'left')
+        for value in (0.0, -1.0, np.nan, np.inf):
+            theta = cad_theta(arm)
+            theta[24] = value
+            with self.assertRaises(ValueError):
+                theta_to_runtime(theta, arm)
 
     def test_one_sided_log_is_rejected(self):
         data = two_sided_log(self.params, np.zeros(7), sides=('left',))

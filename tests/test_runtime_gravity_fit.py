@@ -93,6 +93,48 @@ class RuntimeFitTests(unittest.TestCase):
             np.testing.assert_allclose(estimates, friction, atol=1e-6)
             self.assertTrue(all(row['unpaired_poses'] == 0 for row in report))
 
+    def test_logged_wrist_gains_reconstruct_the_same_hold_torque(self):
+        friction = np.full(7, 0.2)
+        legacy, gravity, params = two_sided_fixture(friction)
+        legacy_updates, legacy_report = fit_runtime(legacy, gravity, params)
+        from lib.pinocchio_gravity_id import KD_HOLD
+
+        data = {key: values.copy() for key, values in legacy.items()}
+        for joint in range(1, 8):
+            kp = 4.0 if joint >= 6 else KP_HOLD[joint - 1]
+            kd = {6: 0.25, 7: 0.30}.get(joint, KD_HOLD[joint - 1])
+            data[f"hold_kp{joint}"] = np.full(len(data["t"]), kp)
+            data[f"hold_kd{joint}"] = np.full(len(data["t"]), kd)
+            dq = 0.02 * data["approach"]
+            new_error = (KP_HOLD[joint - 1] * data[f"e{joint}"] + kd * dq) / kp
+            data[f"e{joint}"] = new_error
+            data[f"q_meas{joint}"] = data[f"q_cmd{joint}"] - new_error
+            data[f"dq_meas{joint}"] = dq
+
+        updates, report = fit_runtime(data, gravity, params)
+        for key in updates:
+            np.testing.assert_allclose(updates[key], legacy_updates[key], atol=1e-12)
+        np.testing.assert_allclose(
+            [row["friction_estimate"] for row in report],
+            [row["friction_estimate"] for row in legacy_report],
+            atol=1e-12,
+        )
+        del data["hold_kd7"]
+        with self.assertRaisesRegex(ValueError, "PD 增益列不完整"):
+            fit_runtime(data, gravity, params)
+
+    def test_new_j3_mirror_sign_in_friction_report(self):
+        friction = np.full(7, 0.20)
+        data, gravity, params = two_sided_fixture(friction)
+        right = data["_side"] == "right"
+        delta = 2 * friction[2] * data["approach"][right] / KP_HOLD[2]
+        data["e3"][right] += delta
+        data["q_meas3"][right] -= delta
+        data["right_j3_mirror_sign"] = np.full(len(right), -1)
+        _, reports = fit_runtime(data, gravity, params)
+        right_j3 = next(row for row in reports if row["side"] == "right" and row["joint"] == 3)
+        self.assertAlmostEqual(right_j3["friction_estimate"], friction[2])
+
     def test_friction_estimate_ignores_gravity_change_between_holds(self):
         friction = np.full(7, 0.25)
         data, gravity, params = two_sided_fixture(friction, g_shift=0.8)

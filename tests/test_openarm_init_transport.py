@@ -60,6 +60,8 @@ public:
 #include <cassert>
 #include <memory>
 int main() {
+    auto passive = openarm_init::OpenArmInitializer::open_bus("fake-can", DEFAULT_MOTOR_CONFIG);
+    assert(passive->fd && !passive->enabled && passive->arm.neutral_frames == 0);
     for (bool debug : {false, true}) {
         std::unique_ptr<openarm::can::socket::OpenArm> hardware(
             openarm_init::OpenArmInitializer::initialize_openarm("fake-can", debug));

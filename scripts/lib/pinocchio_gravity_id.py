@@ -39,6 +39,7 @@ from lib.urdf_arm_gravity import ArmModel, _rpy_matrix, gravity_torque, load_arm
 FINGER_MASS = 2.0 * 0.03602545343277134
 EE_COM = np.array([0.00645, 0.0, 0.1245], dtype=np.float64)
 G_WORLD = np.array([0.0, 0.0, -9.81], dtype=np.float64)
+# Historical calibration CSVs did not record gains.
 KP_HOLD = np.array([2.5, 2.5, 2.0, 2.0, 1.0, 1.0, 1.0], dtype=np.float64)
 KD_HOLD = np.array([0.35, 0.35, 0.3, 0.3, 0.15, 0.12, 0.15], dtype=np.float64)
 # Soft-hold home used by openarm_gravity_calib (left); right is mirrored in joint space.
@@ -233,17 +234,31 @@ def pinocchio_static_regressor(pin, model, data, q7: np.ndarray) -> np.ndarray:
     return y
 
 
+HOLD_GAIN_COLUMNS = frozenset(f"hold_{gain}{joint}"
+                              for gain in ("kp", "kd") for joint in range(1, 8))
+
+
+def check_hold_pd_columns(data: dict[str, np.ndarray]) -> None:
+    available = HOLD_GAIN_COLUMNS.intersection(data)
+    if available and available != HOLD_GAIN_COLUMNS:
+        raise ValueError("软持 PD 增益列不完整，请重新采数")
+    if any(not np.isfinite(data[key]).all() or (data[key] < 0).any() for key in available):
+        raise ValueError("软持 PD 增益包含无效值")
+
+
+def hold_joint_pd_torque(data: dict[str, np.ndarray], joint: int, rows):
+    """Evaluate one joint's logged PD, with historical gains for old CSVs."""
+    kp = data[f"hold_kp{joint}"][rows] if f"hold_kp{joint}" in data else KP_HOLD[joint - 1]
+    kd = data[f"hold_kd{joint}"][rows] if f"hold_kd{joint}" in data else KD_HOLD[joint - 1]
+    pd = kp * data[f"e{joint}"][rows]
+    if f"dq{joint}" in data and f"dq_meas{joint}" in data:
+        pd += kd * (data[f"dq{joint}"][rows] - data[f"dq_meas{joint}"][rows])
+    return pd
+
+
 def hold_pd_torque(data: dict[str, np.ndarray], row: int) -> np.ndarray:
-    """Soft-hold PD torque. tau_ff also contains scale, bias and friction, so it is not G(q)."""
-    err = np.array([data[f"e{j}"][row] for j in range(1, 8)], dtype=np.float64)
-    if "dq1" in data and "dq_meas1" in data:
-        edot = np.array(
-            [data[f"dq{j}"][row] - data[f"dq_meas{j}"][row] for j in range(1, 8)],
-            dtype=np.float64,
-        )
-    else:
-        edot = np.zeros(7, dtype=np.float64)
-    return KP_HOLD * err + KD_HOLD * edot
+    """Reconstruct the soft-hold PD contribution without the gravity feedforward."""
+    return np.array([hold_joint_pd_torque(data, joint, row) for joint in range(1, 8)])
 
 
 def target_tau_from_row(data: dict[str, np.ndarray], row: int) -> np.ndarray:
@@ -337,6 +352,7 @@ def _collect_quiet_regressors(
     traj_lo: int | None = None,
     traj_hi: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ArmModel, Any, Any, Any, str]:
+    check_hold_pd_columns(data)
     mask = data["_side"] == side
     if not np.any(mask):
         raise SystemExit(f"日志里没有 side={side}")

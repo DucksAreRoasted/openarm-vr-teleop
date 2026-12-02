@@ -17,11 +17,11 @@ import numpy as np
 
 from lib.gravity_yaml_io import load_params, write_params
 from lib.calibration_coverage import validation_mask, require_vertical_pairs, VERTICAL_IDS
-from lib.pinocchio_gravity_id import hold_pd_torque
+from lib.pinocchio_gravity_id import check_hold_pd_columns, hold_joint_pd_torque
 
 ROOT = Path(__file__).resolve().parents[2]
-# The calibrator offsets the left goal and mirrors it, so on the right arm's
-# j1/j2/j5–j7 the logged approach sign is opposite to the joint's direction.
+# Historical logs mirrored the release direction on right J1/J2/J5–J7.
+# New logs also mirror J3 and record its sign explicitly.
 APPROACH_JOINT_SIGN = {"left": np.ones(7), "right": np.array([-1, -1, 1, 1, -1, -1, -1.0])}
 
 
@@ -57,6 +57,7 @@ def check_calibration_log(data: dict) -> None:
 
 def collect_holds(data: dict, side: str, speed_max: float = 0.05) -> dict[tuple, dict[int, np.ndarray]]:
     """Quiet soft-hold rows per pose, keyed by pose and approach sign."""
+    check_hold_pd_columns(data)
     idx = np.flatnonzero(data["_side"] == side)
     if len(idx) < 60:
         raise ValueError(f"{side}: 样本不足")
@@ -96,30 +97,54 @@ def collect_holds(data: dict, side: str, speed_max: float = 0.05) -> dict[tuple,
         key = (int(data["traj"][selected[0]]),
                tuple(np.round(np.median(commands[local], axis=0), 3)) if sign else int(group))
         holds.setdefault(key, {})[sign] = selected
+    if np.any(data.get("plan_size", 0) == 34):
+        # Verify coverage from settled encoders; a logged target alone is insufficient.
+        paired = np.any(approach != 0)
+        for pose in (360, 361):
+            groups = next((group for key, group in holds.items() if key[0] == pose), {})
+            for sign in ((1, -1) if paired else (0,)):
+                if sign not in groups:
+                    raise ValueError(f"{side}: 侧举姿态 {pose} 缺少停稳采样（接近方向 {sign}）")
+                rows = groups[sign]
+                for joint in (1, 2, 3, 4):
+                    error = np.median(np.abs(data[f"q_meas{joint}"][rows] - data[f"q_cmd{joint}"][rows]))
+                    if not np.isfinite(error) or error > np.deg2rad(12):
+                        raise ValueError(f"{side}: 侧举姿态 {pose} J{joint} 实测偏离目标 {np.rad2deg(error):.1f}°")
     return holds
 
 
 def hold_target(data: dict, rows: np.ndarray) -> np.ndarray:
     """Median physical gravity torque of one hold; medians stop long dwells dominating."""
-    return np.median(np.array([
-        np.array([data[f"tau_g{j}"][r] for j in range(1, 8)]) + hold_pd_torque(data, r)
-        for r in rows]), axis=0)
+    return np.array([
+        np.median(data[f"tau_g{joint}"][rows] + hold_joint_pd_torque(data, joint, rows))
+        for joint in range(1, 8)
+    ])
 
 
 def fit_runtime(data: dict, gravity: np.ndarray, params: dict,
-                speed_max: float = 0.05, sides: tuple[str, ...] = ("left", "right")) -> tuple[dict, list[dict]]:
+                speed_max: float = 0.05, sides: tuple[str, ...] = ("left", "right"),
+                *, collection_gravity: np.ndarray | None = None) -> tuple[dict, list[dict]]:
+    # For a staged model change, verify the log against the recomputed
+    # collection model while fitting against the proposed runtime model.
     check_calibration_log(data)
     if (np.isin(data["traj"], list(VERTICAL_IDS)).any() and
             "approach" in data and np.any(data["approach"] != 0)):
         require_vertical_pairs(data, sides)
     logged = np.column_stack([data[f"g_model{j}"] for j in range(1, 8)])
-    if not np.allclose(gravity, logged, rtol=2e-4, atol=0.002):
+    expected = gravity if collection_gravity is None else collection_gravity
+    if not np.allclose(expected, logged, rtol=2e-4, atol=0.002):
         raise ValueError("当前物理模型与采数时不一致，拒绝混用旧日志")
     updates, reports = {}, []
     gain = float(params.get("g_scale", params.get("ff_gain", 0.90)))
     if not 0.2 <= gain <= 1.5:
         raise ValueError("Invalid zero-g gain")
+    right_j3_sign = np.asarray(data.get("right_j3_mirror_sign", [1]))
+    if not (np.all(right_j3_sign == 1) or np.all(right_j3_sign == -1)):
+        raise ValueError("右臂 J3 镜像方向不一致，拒绝混用标定日志")
     for side in sides:
+        approach_sign = APPROACH_JOINT_SIGN[side].copy()
+        if side == "right":
+            approach_sign[2] = right_j3_sign[0]
         holds = {key: {sign: (np.median(gravity[rows], axis=0), hold_target(data, rows))
                        for sign, rows in sides_held.items()}
                  for key, sides_held in collect_holds(data, side, speed_max).items()}
@@ -152,7 +177,7 @@ def fit_runtime(data: dict, gravity: np.ndarray, params: dict,
         x, target = np.asarray(gx), np.asarray(targets)
         if not np.isfinite(x).all() or not np.isfinite(target).all():
             raise ValueError("Non-finite calibration data")
-        friction = (APPROACH_JOINT_SIGN[side] * np.median(np.asarray(frictions), axis=0)
+        friction = (approach_sign * np.median(np.asarray(frictions), axis=0)
                     if frictions else None)
         # Alternate held-out poses within each stage to cover wrist/elbow/shoulder.
         validate = validation_mask(np.array(traj_ids))

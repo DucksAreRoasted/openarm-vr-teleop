@@ -217,7 +217,7 @@ limitations under the License.
                   class="visual" />
                 <body name="openarm_left_link5" pos="0.0 -0.0315 0.0955" quat="1.0 0.0 0.0 0.0">
                   <joint name="openarm_left_joint5" type="hinge" ref="0.0" class="motor_DM4310"
-                    range="-1.570796 1.570796" axis="0 0 1" />
+                    range="-2.879793266 2.879793266" axis="0 0 1" />
                   <inertial pos="-0.003049665024221911 0.0008866902457326625 0.043079803024980934"
                     quat="1.0 0.0 0.0 0.0" mass="0.6156588026168502"
                     diaginertia="0.000423 0.000445 0.000324" />
@@ -411,7 +411,7 @@ limitations under the License.
                   class="visual" />
                 <body name="openarm_right_link5" pos="0.0 -0.0315 0.0955" quat="1.0 0.0 0.0 0.0">
                   <joint name="openarm_right_joint5" type="hinge" ref="0.0" class="motor_DM4310"
-                    range="-1.570796 1.570796" axis="0 0 1" />
+                    range="-2.879793266 2.879793266" axis="0 0 1" />
                   <inertial pos="-0.003049665024221911 0.0008866902457326625 0.043079803024980934"
                     quat="1.0 0.0 0.0 0.0" mass="0.6156588026168502"
                     diaginertia="0.000423 0.000445 0.000324" />

@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
         auto expected = quest.sample_at(t);
         auto actual = prep.sample(t);
         assert(expected);
-        reference.follow_startup(actual, .005);
+        reference.follow_path(actual, actual.position, origin, .005);
         for (size_t i = 0; i < 16; ++i) {
             assert(std::abs(actual.position[i]-(*expected)[i].position) < 1e-9);
             assert(std::abs(actual.velocity[i]-(*expected)[i].velocity) < 1e-9);
@@ -64,11 +64,22 @@ int main(int argc, char** argv) {
             assert(reference.velocity()[i] == actual.velocity[i]);
         }
     }
+    // Right jaw stalls during timed startup; the arm waypoints still pass through.
+    auto stalled = prep.sample(1.2);
+    stalled.position[15] = .3;
+    TeachingTrajectory::Pose jaw_feedback{}, still{};
+    jaw_feedback[15] = -.16;
+    for (int tick = 0; tick < 60; ++tick) {
+        reference.follow_path(stalled, jaw_feedback, still, .005);
+        assert(reference.position()[15] - jaw_feedback[15] <= .200001);
+        assert(reference.position()[0] == stalled.position[0]);
+    }
+    assert(reference.position()[15] - jaw_feedback[15] < .051);
     assert(prep.sample(2.25).velocity[0] == 0); // shared end hold
     bool rejected = false;
     auto invalid = prep.sample(0);
     invalid.position[0] = 11;
-    try { reference.follow_startup(invalid, .005); }
+    try { reference.follow_path(invalid, origin, origin, .005); }
     catch (const std::runtime_error&) { rejected = true; }
     assert(rejected);
     // Returning must bypass startup waypoints even when a startup file exists.

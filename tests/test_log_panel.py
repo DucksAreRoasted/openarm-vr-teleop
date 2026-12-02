@@ -48,15 +48,12 @@ class LogReaderTests(unittest.TestCase):
             "INFO",
         )
         self.assertEqual(classify("[replay][ERROR] alignment timed out"), "ERROR")
-<<<<<<< HEAD
         self.assertEqual(classify("[FATAL] stopped"), "FATAL")
         self.assertEqual(classify("[openarm_real_arm] FATAL: boom"), "FATAL")
         self.assertEqual(
             classify("Start with moderate motions; Ctrl+C / record-panel 退出 / fatal lock:"),
             "INFO",
         )
-=======
->>>>>>> origin/main
 
 
 @unittest.skipUnless(QT_AVAILABLE, "PySide6 required")
@@ -82,6 +79,17 @@ class LogPanelTests(unittest.TestCase):
         if self.panel._archive:
             self.panel._archive.close()
         self.directory.cleanup()
+
+    def test_limit_station_source_shows_and_archives_worker_error(self):
+        self.panel.source.setCurrentText("限位标定")
+        self.assertEqual(self.panel.source.currentText(), "限位标定")
+        self.panel.enqueue("can1：[ERROR] J4 重力矩超过预算\n", "限位标定")
+        self.panel.enqueue("其他来源\n", "控制器")
+        self.panel.flush()
+        self.assertIn("J4 重力矩超过预算", self.panel.view.toPlainText())
+        self.assertNotIn("其他来源", self.panel.view.toPlainText())
+        self.assertEqual(self.panel.errors, 1)
+        self.assertIn("[ERROR] [限位标定]", self.panel.archive_path.read_text())
 
     def test_sources_partial_lines_colors_and_filtering(self):
         self.panel.enqueue("[WARN] 控制", "控制器")

@@ -2,6 +2,7 @@
 #include <hardware/mujoco_teleop_hardware.hpp>
 #include <controller/teaching_replay.hpp>
 #include <controller/replay_preparation.hpp>
+#include <controller/replay_path_clock.hpp>
 #include <controller/replay_preparation_job.hpp>
 #include <csignal>
 #include <poll.h>
@@ -244,6 +245,8 @@ void preview(const TeachingTrajectory& trajectory, const std::string& xml,
 int main(int argc, char** argv) {
     try {
         bool simulation = true, source_meters = false, check_only = false, wait_for_start = false;
+        bool recorded_timing = false;
+        std::array<GripperEvents::Initial,2> initial_grip{};
         double speed = 1.0;
         double transition_sec = openarm::scurve::env_double("OPENARM_QUEST_STARTUP_TRANSITION_SEC", 5, 0, 10);
         double hold_sec = openarm::scurve::env_double("OPENARM_QUEST_STARTUP_HOLD_SEC", .6, 0, 5);
@@ -271,6 +274,15 @@ int main(int argc, char** argv) {
                 repeat = std::stoi(text, &end);
                 if (end != text.size() || repeat < 0) throw std::runtime_error("repeat must be a nonnegative integer");
             }
+            else if (arg == "--gripper-events") continue;  // Older launchers explicitly requested the default.
+            else if (arg == "--left-initial" || arg == "--right-initial") {
+                const auto state = value();
+                auto& initial = initial_grip[arg == "--right-initial"];
+                if (state == "open") initial = GripperEvents::Initial::Open;
+                else if (state == "grip") initial = GripperEvents::Initial::Grip;
+                else if (state != "auto") throw std::runtime_error("invalid initial gripper state");
+            }
+            else if (arg == "--recorded-timing") recorded_timing = true;
             else if (arg == "--source-meters") source_meters = true;
             else if (arg == "--sim") simulation = true;
             else if (arg == "--real") simulation = false;
@@ -285,7 +297,11 @@ int main(int argc, char** argv) {
             throw std::runtime_error("two distinct CAN interfaces are required");
         }
         if (!simulation) {
-            std::cout << "[replay] SAFETY_STOP_LIMITS rad_per_sec J1-J6="
+            std::cout << "[replay] RECORDING_SPEED_LIMITS rad_per_sec J1-J2="
+                      << replay_recording_speed_limit(0) << " J3-J4=" << replay_recording_speed_limit(2)
+                      << " J5-J7=" << replay_recording_speed_limit(4)
+                      << " (command and measured speed, " << kReplayRatedSpeedPercent << "% of 24V rated speed)" << std::endl;
+            std::cout << "[replay] PREPARATION_HOLD_STOP_LIMITS rad_per_sec J1-J6="
                       << kReplayArmFeedbackSpeedStop << " J7=" << kReplayWristFeedbackSpeedStop
                       << " gripper=" << kReplayGripperFeedbackSpeedStop
                       << " (absolute measured speed; exceeding limit stops both arms)" << std::endl;
@@ -296,11 +312,13 @@ int main(int argc, char** argv) {
         // Validate the entire input offline, before constructing/enabling hardware.
         TeachingTrajectory trajectory;
         trajectory.load(csv);
-        const size_t gripper_clamped = trajectory.convert_grippers(source_meters, simulation);
-        if (gripper_clamped) {
-            std::cout << "[replay] NORMALIZED gripper_samples=" << gripper_clamped
-                      << (source_meters ? " tolerance_m=0.002" : " tolerance_rad=0.08")
-                      << " (encoder overtravel clamped to stroke)" << std::endl;
+        trajectory.use_gripper_events(source_meters, simulation, initial_grip);
+        for (size_t side = 0; side < 2; ++side) {
+            const auto& jaw = trajectory.gripper_events()[side];
+            for (const auto& e : jaw.events) {
+                std::cout << "[gripper-event] " << (side ? "右" : "左") << "  "
+                          << e.time << " s  " << (jaw.initial_between && &e == &jaw.events.front() ? "保持首帧开度" : e.grip ? "夹持" : "松开") << std::endl;
+            }
         }
         Pose lower{}, upper{};
         for (size_t arm = 0; arm < 2; ++arm) {
@@ -335,6 +353,14 @@ int main(int argc, char** argv) {
             std::cout << "[replay] STARTUP_CHECKED file=" << startup_file
                       << " frames=" << startup.size() << " duration=" << startup.duration() << std::endl;
         }
+        TeachingTrajectory recording_path;
+        std::optional<ReplayPathClock> path_clock;
+        if (!simulation) {
+            recording_path = trajectory.timing_path(.0026); // 0.15 degrees at recorded frames
+            path_clock.emplace(recording_path, speed, recorded_timing);
+            std::cout << (recorded_timing ? "[replay] VR_RECORDED_TIMING" : "[replay] POSITION_PRIORITY") << " source_seconds=" << trajectory.duration()
+                      << " path_knots=" << recording_path.size() << " planned_seconds=" << path_clock->duration() << std::endl;
+        }
         if (check_only) return 0;
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
@@ -351,26 +377,38 @@ int main(int argc, char** argv) {
         ReplayArm left("left", left_can, urdf, lt, model);
         if (!running) return 0;
         ReplayArm right("right", right_can, urdf, rt, model);
-        TeachingReplayReference reference(join(left.pose(), right.pose()), lower, upper);
+        if (!running) return 0;
+        const Pose first_frame = trajectory.sample(0).position;
+        left.enable_neutral();
+        if (!running) return 0;
+        right.enable_neutral();
+        if (!running) return 0;
+        ReplayArm::capture_pair(left, right);
+        const Pose captured = join(left.pose(), right.pose());
+        TeachingReplayReference reference(captured, lower, upper);
         ReplayPreparation preparation(startup_file, transition_sec, hold_sec);
-        preparation.reset(reference.position(), trajectory.sample(0).position, false);
+        preparation_job.start([startup_file, transition_sec, hold_sec, captured, first_frame]() {
+            ReplayPreparation result(startup_file, transition_sec, hold_sec);
+            result.reset(captured, first_frame, false);
+            return result;
+        });
+        bool taking_over = true;
+        double takeover_time = 0, stable_time = 0;
         double preparation_time = 0;
-        bool preparing = !startup_file.empty();
+        bool preparing = false;
         bool aligning = true, paused = false, complete = false;
         bool wait_at_start = wait_for_start, ready = false;
         // Park on the startup end while waiting for play. That pose is the
         // mirrored rest. The recording first frame is reached after play.
-        bool release_at_startup = wait_at_start && preparing && preparation.startup_duration() > 1e-9;
+        bool release_at_startup = false;
         bool hold_startup_ready = false;
         Pose startup_hold{};
+        double path_elapsed = 0, tracking_scale = 0;
         double position = 0, phase_time = 0, settled = 0;
         auto previous = std::chrono::steady_clock::now()-std::chrono::milliseconds(5);
         auto next = std::chrono::steady_clock::now(), next_log = next;
         std::string input;
-        std::cout << "[replay] ALIGNING: "
-                  << (release_at_startup ? "startup trajectory to the mirrored rest pose"
-                                         : "slow transition from measured pose to first frame")
-                  << std::endl;
+        std::cout << "[replay] ALIGNING: holding fresh dual-arm pose; ramping stiffness" << std::endl;
         while (running) {
             const auto now = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(now-previous).count();
@@ -430,47 +468,104 @@ int main(int argc, char** argv) {
                 }
             }
             if (!running) break;
+            if (taking_over) {
+                if (!std::isfinite(dt) || dt <= 0 || dt > .05)
+                    throw std::runtime_error("replay: takeover servo deadline missed");
+                left.read(); right.read();
+                takeover_time += dt;
+                left.hold_takeover(half(captured,0), takeover_time);
+                right.hold_takeover(half(captured,8), takeover_time);
+                const double error = arm_error(captured, join(left.pose(),right.pose()));
+                const double velocity = arm_error(Pose{}, join(left.velocity(),right.velocity()));
+                stable_time = takeover_time >= .5 && error <= .03 && velocity <= .12
+                    ? stable_time + dt : 0;
+                if (takeover_time > 4 && stable_time < .10)
+                    throw std::runtime_error("replay: takeover did not settle; error_rad=" +
+                        std::to_string(error) + " speed_rad_s=" + std::to_string(velocity));
+                if (stable_time >= .10 && preparation_job.take(&preparation)) {
+                    taking_over = false;
+                    preparing = !startup_file.empty();
+                    release_at_startup = wait_at_start && preparing && preparation.startup_duration() > 1e-9;
+                    std::cout << "[replay] TAKEOVER_SETTLED elapsed=" << takeover_time
+                              << " error_rad=" << error << " speed_rad_s=" << velocity << std::endl;
+                }
+                next += std::chrono::milliseconds(5);
+                std::this_thread::sleep_until(next);
+                continue;
+            }
             if (preparation_job.take(&preparation)) {
                 preparing = true;
                 preparation_time = phase_time = 0;
                 next_log = now;
                 std::cout << "[replay] ALIGNING: return trajectory ready; moving to first frame" << std::endl;
             }
-            left.read(); right.read();
+            // Keep playback limits active while braking a paused recording.
+            const bool playing_recording = !aligning && !ready && !complete;
+            right.update_playback_gains(playing_recording, dt);
+            left.read(playing_recording);
+            right.read(playing_recording);
             auto goal = preparing ? preparation.sample(preparation_time) : trajectory.sample(position);
             if (preparation_job.busy()) {
                 goal.position = reference.position();
                 goal.velocity.fill(0);
             }
             const bool timed_startup = preparing && preparation.startup_active(preparation_time);
-            // Lag slows the spline clock. Freezing it cuts the continuous velocity
-            // back into steps, which shows up as tip shake.
-            const double lag = timed_startup ? 0.0 : arm_error(goal.position, reference.position());
+            const double lag = preparing && !timed_startup ? arm_error(goal.position, reference.position()) : 0.0;
             const double rate = lag <= 0.03 ? 1.0 : std::clamp(0.03 / lag, 0.2, 1.0);
-            if (!paused && preparing) {
-                for (auto& v : goal.velocity) v *= rate;
-            } else if (!aligning && !paused && !complete && !ready) {
-                for (auto& v : goal.velocity) v *= speed * rate;
+            const auto measured = join(left.pose(), right.pose());
+            if (!playing_recording) {
+                path_elapsed = 0;
+                tracking_scale = 1;
             } else {
-                goal.velocity.fill(0);
+                // Pace both arms and event times from the worst arm tracking error.
+                double error = arm_error(reference.position(), measured);
+                const auto measured_speed = join(left.velocity(),right.velocity());
+                for (size_t j=0; j<16; ++j) {
+                    if (j%8==7) continue;
+                    error = std::max(error,ReplayPathClock::stopping_lead(j,measured[j],measured_speed[j],
+                                                                         reference.position()[j],reference.velocity()[j]));
+                }
+                const double wanted = paused ? 0.0 : recorded_timing ? 1.0 : std::clamp((.08-error)/.05, 0.0, 1.0);
+                const double previous_scale = tracking_scale;
+                // Ramp the dimensionless clock multiplier when pausing or catching up.
+                double brake_slew = 2.0;
+                if (wanted < previous_scale) {
+                    const auto nominal = path_clock->sample(recording_path,path_elapsed);
+                    const auto ahead = path_clock->sample(recording_path,path_elapsed+dt);
+                    for (size_t j=0; j<16; ++j) {
+                        if (j%8==7) continue;
+                        const double speed = std::max(std::abs(nominal.velocity[j]),std::abs(ahead.velocity[j]));
+                        const double reserve = 1-ReplayPathClock::planned_fraction*previous_scale*previous_scale;
+                        if (speed>0) brake_slew=std::min(brake_slew, reserve*ReplayPathClock::braking_limit(j)/speed);
+                    }
+                }
+                tracking_scale += std::clamp(wanted-tracking_scale, -brake_slew*dt, 2.0*dt);
+                path_elapsed = std::min(path_clock->duration(), path_elapsed + .5*(previous_scale+tracking_scale)*dt);
+                goal = path_clock->sample(recording_path,path_elapsed);
+                position = goal.time;
+                for (auto& v : goal.velocity) v *= tracking_scale;
+            }
+            if (!playing_recording) {
+                for (auto& v : goal.velocity) v *= (!paused && preparing) ? rate : 0.0;
             }
             if (ready && hold_startup_ready) {
                 goal.position = startup_hold;
                 goal.velocity.fill(0);
             }
-            const auto measured = join(left.pose(), right.pose());
-            if (paused) {
+            if (paused && !playing_recording) {
                 goal.position = reference.position();
                 goal.velocity.fill(0);
             }
-            if (timed_startup && !paused) {
-                reference.follow_startup(goal, dt);
+            if ((timed_startup && !paused) || playing_recording) {
+                reference.follow_path(goal, measured, join(left.velocity(), right.velocity()), dt);
             } else {
-                reference.step(goal, measured, join(left.velocity(), right.velocity()), dt, aligning && !preparing);
+                reference.step(goal, measured, join(left.velocity(), right.velocity()), dt,
+                               aligning && !preparing);
             }
             const int diagnostic_phase = (aligning || preparing) ? 1 : (paused || ready || complete) ? 3 : 2;
-            left.set_diagnostic_context(half(goal.position, 0), diagnostic_phase, position);
-            right.set_diagnostic_context(half(goal.position, 8), diagnostic_phase, position);
+            const auto diagnostic_source = playing_recording ? trajectory.sample(position).position : goal.position;
+            left.set_diagnostic_context(half(diagnostic_source, 0), diagnostic_phase, position);
+            right.set_diagnostic_context(half(diagnostic_source, 8), diagnostic_phase, position);
             left.send(half(reference.position(), 0), half(reference.velocity(), 0));
             right.send(half(reference.position(), 8), half(reference.velocity(), 8));
             if (!paused) phase_time += dt;
@@ -503,9 +598,9 @@ int main(int argc, char** argv) {
                     else std::cout << "[replay] PLAYING" << std::endl;
                 }
             } else if (!aligning && !paused && !complete && !ready) {
-                position = std::min(trajectory.duration(), position + dt * speed * rate);
-                if (position >= trajectory.duration()) {
-                    const bool at_end = arm_error(goal.position, reference.position()) < .015 && arm_error(goal.position, measured) < .12;
+                if (path_elapsed >= path_clock->duration()) {
+                    const bool at_end = arm_error(goal.position, reference.position()) < .015 && arm_error(goal.position, measured) < .03 &&
+                                        arm_error(Pose{},join(left.velocity(),right.velocity())) < .12;
                     settled = at_end ? settled+dt : 0;
                     if (settled > .3) {
                         if (repeat == 0 || cycle < repeat) {
@@ -528,6 +623,9 @@ int main(int argc, char** argv) {
                           << " preparation_time=" << preparation_time
                           << " startup_duration=" << preparation.startup_duration()
                           << " preparation_duration=" << preparation.duration()
+                          << " left_grip(goal,cmd,q,Nm)=" << goal.position[7] << "," << left.gripper_command() << "," << measured[7] << "," << left.measured[7].effort
+                          << " right_grip(goal,cmd,q,Nm)=" << goal.position[15] << "," << right.gripper_command() << "," << measured[15] << "," << right.measured[7].effort
+                          << " tracking_scale=" << tracking_scale
                           << " error=" << arm_error(goal.position, measured) << std::endl;
                 next_log = now+std::chrono::milliseconds(500);
             }

@@ -106,6 +106,9 @@ class ReplayDialogTests(unittest.TestCase):
             metadata.write_text(json.dumps({"gripper_units": "meters"}))
             dialog = ReplayDialog(source=directory)
             self.assertEqual(dialog.units.currentIndex(), 1)
+            metadata.unlink()
+            dialog.source.setText(str(path / "unknown.csv"))
+            self.assertEqual(dialog.units.currentIndex(), 0)
             metadata.write_text(json.dumps({"gripper_units": "radians"}))
             dialog.source.setText(str(path / "real_teleop_dual_merged.csv"))
             self.assertEqual(dialog.units.currentIndex(), 0)
@@ -129,6 +132,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_background_return_preparation_waits_for_manual_play(self):
         dialog = ReplayDialog()
+        dialog.safety.setChecked(True)
         with patch.object(dialog, "_running", return_value=True):
             self.feed(dialog, "[replay] ALIGNING: preparing return; holding final pose")
             self.feed(dialog, "[replay] PROGRESS time=0 duration=10 phase=preparing")
@@ -182,6 +186,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_scrub_sends_seek_on_release_and_preserves_drag_position(self):
         dialog = ReplayDialog()
+        dialog.mode.setCurrentIndex(0)
         with patch.object(dialog, "_running", return_value=True), \
              patch.object(dialog.process, "write") as write:
             self.feed(dialog, "[replay] PLAYING mode=preview\n"
@@ -210,6 +215,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_alignment_allows_pause_but_disables_scrubbing(self):
         dialog = ReplayDialog()
+        dialog.mode.setCurrentIndex(0)
         with patch.object(dialog, "_running", return_value=True):
             self.feed(dialog, "[replay] ALIGNING mode=preview transition_seconds=2\n"
                       "[replay] PROGRESS time=0 duration=10 phase=aligning mode=preview")
@@ -287,6 +293,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_repeat_editable_at_endpoints_and_sent_before_next_play(self):
         dialog = ReplayDialog()
+        dialog.safety.setChecked(True)
         with patch.object(dialog, "_running", return_value=True), \
              patch.object(dialog.process, "write", side_effect=lambda data: len(data)) as write:
             self.feed(dialog, "[replay] PLAYING")
@@ -314,6 +321,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_end_infinite_loop_preserves_pause_and_can_restart_infinite(self):
         dialog = ReplayDialog()
+        dialog.safety.setChecked(True)
         dialog.repeat.setValue(0)
         dialog._active_repeat = 0
         with patch.object(dialog, "_running", return_value=True), \
@@ -352,6 +360,7 @@ class ReplayDialogTests(unittest.TestCase):
 
     def test_failed_prepare_write_keeps_final_pose_state(self):
         dialog = ReplayDialog()
+        dialog.safety.setChecked(True)
         with patch.object(dialog, "_running", return_value=True), \
              patch.object(dialog.process, "write", return_value=-1):
             self.feed(dialog, "[replay] COMPLETE: holding final pose")
@@ -366,13 +375,20 @@ class ReplayDialogTests(unittest.TestCase):
             source = Path(directory) / "trajectory.csv"
             source.touch()
             dialog = ReplayDialog(source=str(source))
+            self.assertEqual(dialog.mode.currentIndex(), 1)
+            self.assertEqual(dialog.units.currentIndex(), 0)
+            self.assertFalse(dialog.prepare.isEnabled())
+            dialog.safety.setChecked(True)
             self.assertTrue(dialog.prepare.isEnabled())
             self.assertFalse(dialog.start.isEnabled())
             with patch.object(dialog.process, "start") as spawn:
                 dialog._start()
                 spawn.assert_not_called()
                 dialog.prepare.click()
-                self.assertIn("--wait-for-start", spawn.call_args.args[1])
+                args = spawn.call_args.args[1]
+                self.assertIn("--wait-for-start", args)
+                self.assertIn("--real", args)
+                self.assertFalse(any("initial" in arg for arg in args))
             dialog.close()
 
 

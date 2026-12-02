@@ -26,6 +26,18 @@ Dynamics::Dynamics(std::string urdf_path, std::string start_link, std::string en
 Dynamics::~Dynamics() {}
 
 bool Dynamics::Init() {
+    for (double scale : link_mass_scales_) {
+        if (!std::isfinite(scale) || scale <= 0.0) {
+            fprintf(stderr, "Invalid link mass scale: must be finite and positive\n");
+            return false;
+        }
+    }
+    for (double delta : link_com_deltas_) {
+        if (!std::isfinite(delta)) {
+            fprintf(stderr, "Invalid link CoM delta: must be finite\n");
+            return false;
+        }
+    }
     std::ifstream file(urdf_path);
     if (!file.is_open()) {
         fprintf(stderr, "Failed to open URDF file: %s\n", urdf_path.c_str());
@@ -49,7 +61,7 @@ bool Dynamics::Init() {
         if (!link || !link->inertial) {
             continue;
         }
-        const double s = std::clamp(link_mass_scales_[static_cast<size_t>(i)], 0.2, 3.0);
+        const double s = link_mass_scales_[static_cast<size_t>(i)];
         link->inertial->mass *= s;
         link->inertial->ixx *= s;
         link->inertial->ixy *= s;
@@ -124,9 +136,7 @@ void Dynamics::SetLinkMassScales(const std::array<double, 7>& scales) {
 }
 
 void Dynamics::SetLinkComDeltas(const std::array<double, 21>& deltas_xyz) {
-    for (size_t i = 0; i < link_com_deltas_.size(); ++i) {
-        link_com_deltas_[i] = std::clamp(deltas_xyz[i], -0.08, 0.08);
-    }
+    link_com_deltas_ = deltas_xyz;
 }
 
 bool Dynamics::ReinitWithMassScales(const std::array<double, 7>& scales) {

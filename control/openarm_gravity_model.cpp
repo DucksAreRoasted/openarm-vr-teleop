@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
                                              model.wrist_camera_offset_right;
             dynamics->SetWristCameraMass(wrist_camera_mass_for(model, side), index == 0,
                                          offset[0], offset[1], offset[2]);
-            dynamics->SetDistalMassGains(model.distal_ee_gain, model.distal_cam_gain);
+            dynamics->SetDistalMassGains(model.distal_ee_gain, wrist_camera_gains_for(model, side));
         }
         std::cout.rdbuf(output);
         std::cout << std::setprecision(17);
@@ -45,6 +45,8 @@ int main(int argc, char** argv) {
             std::stringstream row(line);
             std::string token;
             std::getline(row, token, ',');
+            const bool drag = token == "drag-left" || token == "drag-right";
+            if (drag) token.erase(0, 5);
             if (token != "left" && token != "right") throw std::runtime_error("Invalid side");
             const int index = token == "left" ? 0 : 1;
             std::array<double, 7> q{}, g{};
@@ -57,7 +59,12 @@ int main(int argc, char** argv) {
             }
             if (std::getline(row, token, ',')) throw std::runtime_error("Extra joint angle");
             arms[index]->GetGravity(q.data(), g.data());
-            for (int j = 0; j < 7; ++j) std::cout << (j ? "," : "") << g[j];
+            for (int j = 0; j < 7; ++j) {
+                const double torque = drag ? compose_tau_ff(g[j], index == 0 ? left : right, j,
+                                                             0.0, model.ff_gain) : g[j];
+                std::cout << (j ? "," : "") << torque;
+            }
+            if (drag) std::cout << ',' << std::clamp(model.wrist_zero_g_kd, 0.0, 1.5);
             std::cout << '\n';
         }
     } catch (const std::exception& error) {

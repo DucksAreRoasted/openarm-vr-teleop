@@ -29,8 +29,12 @@ struct Arm {
     Part& get_gripper() { return gripper; }
     void init_arm_motors(const std::vector<openarm::damiao_motor::MotorType>& types,
                          const std::vector<uint32_t>& ids, const std::vector<uint32_t>& rx) {
-        assert(types.size() == 7 && ids.size() == 7 && rx.size() == 7);
-        for (auto id : ids) joints.motors.push_back({std::chrono::steady_clock::now(), 0, id});
+        assert(types.size() == ids.size() && ids.size() == rx.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            assert(rx[i] == ids[i] + 0x10);
+            assert(types[i] == kGravityArmMotorTypes.at(ids[i] - 1));
+            joints.motors.push_back({std::chrono::steady_clock::now(), 0, ids[i]});
+        }
     }
     void init_gripper_motor(openarm::damiao_motor::MotorType, uint32_t id, uint32_t rx) {
         assert(id == 8 && rx == 0x18);
@@ -59,6 +63,20 @@ int main(int argc, char** argv) {
             assert(std::abs(compose_tau_ff(.4, rt, j, dq, .95)-.38)<1e-12);
         }
     }
+    GravityTune drag;
+    drag.fc[4] = .2;
+    drag.fv[4] = .03;
+    double blend = 0;
+    for (int tick = 0; tick < 100; ++tick) blend = drag_friction_blend(blend, true, .01);
+    assert(blend == 1);
+    for (double dq : {-.4, 0., .4}) {
+        const double torque = drag_tau_ff(.4, drag, 4, dq, .95, blend);
+        assert(std::abs(torque - (.38 + friction_torque(dq, .2, .03, drag.fk[4]))) < 1e-12);
+    }
+    assert(drag_tau_ff(1e3, drag, 4, .4, .95, blend) == kTauFfLimits[4]);
+    assert(drag_friction_blend(.5, false, 3.) == .48);
+    for (int tick = 0; tick < 100; ++tick) blend = drag_friction_blend(blend, false, .01);
+    assert(blend == 0 && drag_tau_ff(.4, drag, 4, .4, .95, blend) == .4 * .95);
     std::remove(path.c_str());
     GravityModel model;
     model.gripper_motor_kg = 0.0;
@@ -88,4 +106,14 @@ int main(int argc, char** argv) {
     right.joints.motors[6].received = now;
     right.joints.motors[6].error = 2;
     assert(evaluate_openarm_feedback(right, now).fault == CanFeedbackFault::ErrorCode);
+
+    Arm single;
+    initialize_single_joint_motor(single, 4);
+    assert(single.joints.motors.size() == 1 && single.gripper.motors.empty());
+    auto& j5 = single.joints.motors.front();
+    assert(j5.get_send_can_id() == 0x05 && j5.get_recv_can_id() == 0x15);
+    now = std::chrono::steady_clock::now();
+    assert(evaluate_openarm_feedback(single, now).ok);
+    j5.received = {};
+    assert(evaluate_openarm_feedback(single, now).fault == CanFeedbackFault::NeverReceived);
 }

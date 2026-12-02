@@ -27,12 +27,16 @@ def resolve_scene_xml() -> str:
     return str(REPO_SCENE)
 
 
-def build(command: list[str]) -> None:
+def with_ros_environment(command: list[str]) -> list[str]:
     # A GUI launch may not inherit ROS's Python module paths from a terminal.
     setup = Path("/opt/ros/humble/setup.bash")
     if setup.is_file():
-        command = ["bash", "-c", '. "$1"; shift; exec "$@"', "replay-build", str(setup), *command]
-    subprocess.run(command, check=True)
+        return ["bash", "-c", '. "$1"; shift; exec "$@"', "replay", str(setup), *command]
+    return command
+
+
+def build(command: list[str]) -> None:
+    subprocess.run(with_ros_environment(command), check=True)
 
 
 def validate_split(path: Path) -> None:
@@ -82,6 +86,49 @@ def resolve_source(path: Path, temporary: Path) -> Path:
     raise ValueError("请选择片段目录（如批次/01）或双臂合并 CSV")
 
 
+def with_measured_grippers(source: Path, episode: Path, temporary: Path) -> Path:
+    """VR merged q stores MIT targets, including a backward step at contact."""
+    from merge_dual_real_recordings import interpolate
+
+    times, openings = [], []
+    with episode.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            t = float(row["time"])
+            pair = [float(row["l_obs7"]), float(row["r_obs7"])]
+            if (not all(math.isfinite(value) for value in (t, *pair))
+                    or t < 0 or (times and t <= times[-1])):
+                raise ValueError(f"{episode}: 夹爪反馈时间或位置无效")
+            times.append(t)
+            openings.append(pair)
+    if len(times) < 2:
+        raise ValueError(f"{episode}: 夹爪反馈不足两帧")
+    output = temporary / "measured_grippers.csv"
+    with source.open(newline="") as original, output.open("w", newline="") as dest:
+        reader = csv.reader(original)
+        header = next(reader)
+        indices = [header.index("q7"), header.index("q15")]
+        writer = csv.writer(dest)
+        writer.writerow(header)
+        start = None
+        elapsed = 0.
+        for row in reader:
+            if not row:
+                continue
+            t = float(row[0])
+            if start is None:
+                start = t
+            elapsed = t - start
+            for index, value in zip(indices, interpolate(times, openings, elapsed)):
+                row[index] = str(value)
+            writer.writerow(row)
+    # Both streams start with the same segment. Allow startup and endpoint
+    # skew of a few observation frames, but reject an unrelated time span.
+    if times[0] > .15 or abs(times[-1] - elapsed) > .15:
+        raise ValueError(f"{episode}: 夹爪反馈与动作时间范围不匹配")
+    print("[replay] 夹爪开合事件依据同片段编码器反馈", flush=True)
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -97,6 +144,9 @@ def main() -> int:
     parser.add_argument("--wait-for-start", action="store_true", help="到达首帧后保持，等待 play 指令再回放")
     parser.add_argument("--startup-file", type=Path,
                         help="起手轨迹 CSV（夹爪电机弧度），默认沿用 Quest 起手轨迹")
+    parser.add_argument("--gripper-events", action="store_true", help=argparse.SUPPRESS)
+    for side in ("left", "right"):
+        parser.add_argument(f"--{side}-initial", choices=("auto", "open", "grip"), default="auto")
     args = parser.parse_args()
     if not .1 <= args.speed <= 1:
         parser.error("speed 必须在 0.1～1.0 之间")
@@ -108,6 +158,13 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="openarm-replay-") as directory:
             source = resolve_source(args.source, Path(directory))
+            selected = args.source.expanduser().resolve()
+            segment = selected if selected.is_dir() else selected.parent
+            episode = segment / "lerobot_episode.csv"
+            recorded_timing = (not args.source_meters and episode.is_file()
+                    and (selected.is_dir() or selected.name == "real_teleop_dual_merged.csv"))
+            if recorded_timing:
+                source = with_measured_grippers(source, episode, Path(directory))
             print("[replay] BUILDING", flush=True)
             build(["cmake", "-S", str(ROOT), "-B", str(ROOT / "build"),
                    f"-DPython3_EXECUTABLE={sys.executable}"])
@@ -120,6 +177,9 @@ def main() -> int:
                        "--xml", resolve_scene_xml(),
                        "--gravity-yaml", os.environ.get("OPENARM_GRAVITY_YAML", str(ROOT / "config/gravity_comp.yaml")),
                        "--left-can", args.left_can, "--right-can", args.right_can]
+            command.extend(["--left-initial", args.left_initial, "--right-initial", args.right_initial])
+            if recorded_timing:
+                command.append("--recorded-timing")
             if args.source_meters:
                 command.append("--source-meters")
             if args.check:
@@ -143,7 +203,7 @@ def main() -> int:
                         pass
             signal.signal(signal.SIGINT, forward)
             signal.signal(signal.SIGTERM, forward)
-            child = subprocess.Popen(command, cwd=ROOT)
+            child = subprocess.Popen(with_ros_environment(command), cwd=ROOT)
             for sig in pending_signals:
                 forward(sig, None)
             # Do not report completion to Qt until the servo has disabled motors.

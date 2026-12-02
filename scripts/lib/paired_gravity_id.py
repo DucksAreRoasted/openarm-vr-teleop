@@ -26,8 +26,6 @@ EE_OFFSET = np.array([0.0, 0.0, 0.1475])  # same point mass offset as the runtim
 NOISE_NM = 0.05
 PRIOR_MASS_FRACTION = 0.30
 PRIOR_COM_M = 0.03
-MASS_SCALE_RANGE = (0.5, 2.0)
-COM_LIMIT_M = 0.08  # runtime clamps link_com_delta to this
 
 
 @dataclass
@@ -82,7 +80,10 @@ def distal_masses(params: dict, side: str) -> list[tuple[float, np.ndarray]]:
         masses.append((FINGER_MASS + max(0.0, params["gripper_motor_kg"])
                        + max(0.0, params["ee_payload_kg"]), EE_OFFSET))
     if params.get(f"{side}_wrist_camera_present", True):
-        masses.append((max(0.0, params["wrist_camera_kg"]),
+        mass = params.get(f"{side}_wrist_camera_kg", -1.0)
+        if mass < 0:
+            mass = params["wrist_camera_kg"]
+        masses.append((max(0.0, mass),
                        np.asarray(params[f"wrist_camera_offset_{side}"], dtype=float)))
     return masses
 
@@ -110,18 +111,21 @@ def solve_theta(y: np.ndarray, target: np.ndarray, theta0: np.ndarray, arm: ArmM
 
 
 def theta_to_runtime(theta: np.ndarray, arm: ArmModel) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    scales, deltas, clipped = np.ones(7), np.zeros((7, 3)), []
+    # Keep the fitted physical parameters intact; reject invalid models instead
+    # of silently changing the mass or first moments during conversion.
+    if not np.all(np.isfinite(theta)):
+        raise ValueError("惯量辨识结果包含非有限值，不能写入")
+    scales, deltas = np.ones(7), np.zeros((7, 3))
     for i in range(7):
         m0, c0 = arm.masses[i+1], arm.coms[i+1]
-        scale = theta[4*i] / m0
-        scales[i] = np.clip(scale, *MASS_SCALE_RANGE)
-        if scales[i] != scale:
-            clipped.append(f"link{i+1} 质量倍率 {scale:.2f}")
-        com = theta[4*i+1:4*i+4] / (scales[i] * m0)
-        deltas[i] = np.clip(com - c0, -COM_LIMIT_M, COM_LIMIT_M)
-        if not np.allclose(deltas[i], com - c0):
-            clipped.append(f"link{i+1} 质心偏移 {np.round(com - c0, 3).tolist()} m")
-    return scales, deltas, clipped
+        mass = theta[4*i]
+        if mass <= 0:
+            raise ValueError(f"link{i+1} 辨识质量必须大于零，不能写入")
+        scales[i] = mass / m0
+        deltas[i] = theta[4*i+1:4*i+4] / mass - c0
+    if not np.all(np.isfinite(scales)) or not np.all(np.isfinite(deltas)):
+        raise ValueError("惯量辨识参数转换溢出，不能写入")
+    return scales, deltas, []
 
 
 def runtime_theta(arm: ArmModel, scales: np.ndarray, deltas: np.ndarray) -> np.ndarray:
@@ -149,5 +153,7 @@ def identify_side(data: dict, side: str, urdf: Path, params: dict,
 
     scales_t, deltas_t, _ = theta_to_runtime(solve_theta(y[train], links_target[train], theta0, arm), arm)
     validation = rms(runtime_theta(arm, scales_t, deltas_t))
-    scales, deltas, clipped = theta_to_runtime(solve_theta(y, links_target, theta0, arm), arm)
+    # Keep the dedicated lateral validation pose independent of the exported fit as well.
+    refit = poses.traj != 361
+    scales, deltas, clipped = theta_to_runtime(solve_theta(y[refit], links_target[refit], theta0, arm), arm)
     return SideIdentification(side, scales, deltas, clipped, validation, rms(theta0), len(poses.traj))
